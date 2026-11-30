@@ -34,7 +34,7 @@ impl Hit {
         let r = if self.root == Root::Hkcu { "HKCU" } else { "HKLM" };
         match &self.value {
             Some(v) => format!("{r}\\{}  \u{00B7}  {}", self.key, if v.is_empty() { "(Default)" } else { v }),
-            None => format!("{r}\\{}  (whole entry)", self.key),
+            None => winrust_common::tf!("{r}\\{}  (whole entry)", "{r}\\{}  (whole entry)", vi: "{r}\\{}  (toàn bộ mục)", self.key),
         }
     }
 }

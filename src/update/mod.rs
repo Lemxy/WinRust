@@ -12,8 +12,8 @@ use manifest::{sha256_hex, verify, ver};
 use swap::swap_all;
 
 /// The owner's ed25519 public key (`winrust-sign keygen`). The private half never enters the repository.
-const KEY: &str = include_str!("../../update-key.pub");
-pub(crate) const BASE: &str = "https://github.com/Lemxy/WinRust/releases";
+const KEY: &str = include_str!("../../update-key-vn.pub");
+pub(crate) const BASE: &str = "https://github.com/iamtayky/WinRust-VN/releases";
 const TASK: &str = "WinRust-update";
 /// The "Installed apps" entry: WinRust can be removed from Windows Settings even when the downloaded exe is gone (#178).
 const ARP: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WinRust";
@@ -76,7 +76,7 @@ pub(crate) fn autoupdate() -> Result<String, String> {
         match r {
             Ok(m) if m.is_empty() => {}
             Ok(m) => log(&format!("autoupdate: {m}")),
-            Err(e) => log(&tf!("autoupdate: ОШИБКА {e}", "autoupdate: ERROR {e}", ja: "自動更新: エラー {e}", pt: "autoupdate: ERRO {e}", zh: "autoupdate: 错误 {e}")),
+            Err(e) => log(&tf!("autoupdate: ОШИБКА {e}", "autoupdate: ERROR {e}", ja: "自動更新: エラー {e}", pt: "autoupdate: ERRO {e}", zh: "autoupdate: 错误 {e}", vi: "autoupdate: LỖI {e}")),
         }
     }
     // a new WinRust.exe was swapped in: it brings its plugins now (from_self), not at the next daily run
@@ -109,7 +109,7 @@ fn from_self(work: &Path) -> Result<String, String> {
             Err(e) => errs.push(e),
         }
     }
-    let msg = if done.is_empty() { String::new() } else { tf!("{own}: обновлено {}", "{own}: updated {}", ja: "{own}: {} を更新しました", pt: "{own}: atualizado {}", zh: "{own}：已更新 {}", done.join(", ")) };
+    let msg = if done.is_empty() { String::new() } else { tf!("{own}: обновлено {}", "{own}: updated {}", ja: "{own}: {} を更新しました", pt: "{own}: atualizado {}", zh: "{own}：已更新 {}", vi: "{own}: đã cập nhật {}", done.join(", ")) };
     if errs.is_empty() {
         let _ = fs::write(home().join("plugins.txt"), &own); // failed files are retried on the next run
         Ok(msg)
@@ -156,14 +156,14 @@ fn check(work: &Path) -> Result<String, String> {
     let m = verify(&text, &sig, KEY)?;
     // Only a newer release replaces anything: an older signed manifest is a rollback attack, an equal one would
     // overwrite a local build of the same version.
-    let new_v = ver(&m.version).ok_or("manifest version is not like v1.2.3")?;
+    let new_v = ver(&m.version).ok_or(winrust_common::t!("manifest version is not like v1.2.3", "manifest version is not like v1.2.3", vi: "phiên bản manifest không có dạng v1.2.3"))?;
     let vfile = home().join("version.txt");
     if let Some(cur) = fs::read_to_string(&vfile).ok().and_then(|s| ver(s.trim())) {
         if new_v < cur {
-            return Err(tf!("{}: релиз старше установленного, отказ", "{}: older than the installed release, refused", ja: "{}: インストール済みのリリースより古いため拒否しました", pt: "{}: mais antiga que a versão instalada, recusada", zh: "{}：比已安装的版本旧，已拒绝", m.version));
+            return Err(tf!("{}: релиз старше установленного, отказ", "{}: older than the installed release, refused", ja: "{}: インストール済みのリリースより古いため拒否しました", pt: "{}: mais antiga que a versão instalada, recusada", zh: "{}：比已安装的版本旧，已拒绝", vi: "{}: cũ hơn phiên bản đã cài, từ chối", m.version));
         }
         if new_v == cur {
-            return Ok(tf!("{}: всё актуально", "{}: up to date", ja: "{}: 最新です", pt: "{}: atualizado", zh: "{}：已是最新", m.version));
+            return Ok(tf!("{}: всё актуально", "{}: up to date", ja: "{}: 最新です", pt: "{}: atualizado", zh: "{}：已是最新", vi: "{}: đã cập nhật", m.version));
         }
     }
     let (mut done, mut errs) = (vec![], vec![]);
@@ -176,14 +176,14 @@ fn check(work: &Path) -> Result<String, String> {
         // GitHub turns spaces in asset names into dots
         let got = fetch(&format!("{BASE}/download/{}/{}", m.version, name.replace(' ', ".")), &tmp).and_then(|_| {
             let b = fs::read(&tmp).map_err(|e| e.to_string())?;
-            if sha256_hex(&b) == *sha { Ok(()) } else { Err(tf!("{name}: хеш не совпадает с манифестом", "{name}: hash does not match the manifest", ja: "{name}: ハッシュがマニフェストと一致しません", pt: "{name}: o hash não corresponde ao manifesto", zh: "{name}：哈希与清单不匹配")) }
+            if sha256_hex(&b) == *sha { Ok(()) } else { Err(tf!("{name}: хеш не совпадает с манифестом", "{name}: hash does not match the manifest", ja: "{name}: ハッシュがマニフェストと一致しません", pt: "{name}: o hash não corresponde ao manifesto", zh: "{name}：哈希与清单不匹配", vi: "{name}: hash không khớp manifest")) }
         });
         match got.and_then(|_| swap_all(&tmp, &stale)) {
             Ok(()) => done.push(name.as_str()),
             Err(e) => errs.push(e),
         }
     }
-    let msg = if done.is_empty() { tf!("{}: всё актуально", "{}: up to date", ja: "{}: 最新です", pt: "{}: atualizado", zh: "{}：已是最新", m.version) } else { tf!("{}: обновлено {}", "{}: updated {}", ja: "{}: {} を更新しました", pt: "{}: atualizado {}", zh: "{}：已更新 {}", m.version, done.join(", ")) };
+    let msg = if done.is_empty() { tf!("{}: всё актуально", "{}: up to date", ja: "{}: 最新です", pt: "{}: atualizado", zh: "{}：已是最新", vi: "{}: đã cập nhật", m.version) } else { tf!("{}: обновлено {}", "{}: updated {}", ja: "{}: {} を更新しました", pt: "{}: atualizado {}", zh: "{}：已更新 {}", vi: "{}: đã cập nhật {}", m.version, done.join(", ")) };
     if errs.is_empty() {
         let _ = fs::write(&vfile, &m.version); // failed files are retried: the version is recorded only when all went through
         Ok(msg)
@@ -193,7 +193,7 @@ fn check(work: &Path) -> Result<String, String> {
 /// After install / uninstall: the task and the installer copy exist exactly while at least one plugin is installed.
 pub(crate) fn updater_sync() {
     if PLUGINS.iter().any(|p| (p.installed)()) {
-        soft(t!("автообновление не включено", "automatic updates were not enabled", ja: "自動更新は有効になりませんでした", pt: "as atualizações automáticas não foram ativadas", zh: "未启用自动更新"), enable());
+        soft(t!("автообновление не включено", "automatic updates were not enabled", ja: "自動更新は有効になりませんでした", pt: "as atualizações automáticas não foram ativadas", zh: "未启用自动更新", vi: "chưa bật được cập nhật tự động"), enable());
     } else {
         let _ = run("schtasks", &["/delete", "/tn", TASK, "/f"]);
         let _ = run("reg", &["delete", ARP, "/f"]);
@@ -212,7 +212,7 @@ fn enable() -> Result<(), String> {
     let uninstall = format!("\"{exe}\" rollback --yes");
     let vals = [("DisplayName", "REG_SZ", "WinRust"), ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION")), ("Publisher", "REG_SZ", "Lemxy"), ("DisplayIcon", "REG_SZ", &exe), ("UninstallString", "REG_SZ", &uninstall), ("NoModify", "REG_DWORD", "1"), ("NoRepair", "REG_DWORD", "1")];
     for (name, kind, data) in vals {
-        soft(t!("нет записи в «Установленных приложениях»", "no entry in Installed apps", ja: "インストール済みアプリに登録されませんでした", pt: "sem entrada em Aplicativos instalados", zh: "未添加到“已安装的应用”"), run("reg", &["add", ARP, "/v", name, "/t", kind, "/d", data, "/f"]));
+        soft(t!("нет записи в «Установленных приложениях»", "no entry in Installed apps", ja: "インストール済みアプリに登録されませんでした", pt: "sem entrada em Aplicativos instalados", zh: "未添加到“已安装的应用”", vi: "chưa có mục trong Ứng dụng đã cài"), run("reg", &["add", ARP, "/v", name, "/t", kind, "/d", data, "/f"]));
     }
     // SYSTEM: writes Program Files without asking. At boot (after 5 min: the network is up) and daily at a random time.
     let task = format!(

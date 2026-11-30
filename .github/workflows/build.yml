@@ -1,15 +1,49 @@
-# Builds and tests pushes to main and pull requests. Only pushes to main retain the installer artifact.
+# Also called directly by sync/release: a GITHUB_TOKEN push does not trigger CI.
 name: build
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+    outputs:
+      artifact:
+        value: ${{ jobs.build.outputs.artifact }}
+      commit:
+        value: ${{ jobs.build.outputs.commit }}
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      artifact: WinRust-${{ steps.source.outputs.commit }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - id: source
+        shell: pwsh
+        run: '"commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check translations and VN update configuration
+        run: |
+          node --test scripts/check-translations.test.mjs scripts/release.test.mjs scripts/maintenance.test.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node scripts/check-translations.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node scripts/check-release-config.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -22,8 +56,10 @@ jobs:
       - name: Test rust-search
         run: cargo test
         working-directory: plugins/rust-search
+      - name: Name the installer
+        run: Copy-Item -LiteralPath target/release/plugin-launcher.exe -Destination target/release/WinRust.exe
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
         with:
-          name: WinRust
-          path: target/release/plugin-launcher.exe
+          name: WinRust-${{ steps.source.outputs.commit }}
+          path: target/release/WinRust.exe
+          if-no-files-found: error

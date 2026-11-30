@@ -450,6 +450,7 @@ fn bootstrap() -> bool {
 }
 
 fn main() {
+    winrust_common::utf8_console();
     let a: Vec<String> = std::env::args().skip(1).collect();
     let code = match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => { if !bootstrap() { run_shell(); } 0 }
@@ -464,20 +465,20 @@ fn main() {
         ["--enable"] => {
             let exe = std::env::current_exe().unwrap_or_default();
             if !find_exe("topbar.exe").exists() {
-                eprintln!("refusing: topbar.exe is not next to {} (no bar = no way to launch anything)", exe.display());
+                eprintln!("{}", winrust_common::tf!("refusing: topbar.exe is not next to {} (no bar = no way to launch anything)", "refusing: topbar.exe is not next to {} (no bar = no way to launch anything)", vi: "từ chối: topbar.exe không nằm cạnh {} (không có thanh tác vụ sẽ không thể mở chương trình)", exe.display()));
                 1
             } else if reg(&["add", WINLOGON, "/v", "Shell", "/t", "REG_SZ", "/d", &exe.to_string_lossy(), "/f"]).is_some() {
-                println!("done: you get rs-shell instead of explorer at the next sign-in.\nundo: rs-shell --disable   (or: reg delete \"{WINLOGON}\" /v Shell /f)");
+                println!("{}", winrust_common::tf!("done: you get rs-shell instead of explorer at the next sign-in.\nundo: rs-shell --disable   (or: reg delete \"{WINLOGON}\" /v Shell /f)", "done: you get rs-shell instead of explorer at the next sign-in.\nundo: rs-shell --disable   (or: reg delete \"{WINLOGON}\" /v Shell /f)", vi: "xong: rs-shell thay explorer ở lần đăng nhập tiếp theo.\nhoàn tác: rs-shell --disable   (hoặc: reg delete \"{WINLOGON}\" /v Shell /f)"));
                 0
-            } else { eprintln!("reg add failed"); 1 }
+            } else { eprintln!("{}", winrust_common::tf!("reg add failed", "reg add failed", vi: "thêm registry thất bại")); 1 }
         }
         ["--disable"] => {
             // deleting a value that is not there is fine too
             let _ = reg(&["delete", WINLOGON, "/v", "Shell", "/f"]);
-            println!("done: normal shell at the next sign-in");
+            println!("{}", winrust_common::tf!("done: normal shell at the next sign-in", "done: normal shell at the next sign-in", vi: "xong: khôi phục shell thường ở lần đăng nhập tiếp theo"));
             0
         }
-        _ => { eprintln!("usage: rs-shell [--enable | --disable | --dry-run]"); 2 }
+        _ => { eprintln!("{}", winrust_common::tf!("usage: rs-shell [--enable | --disable | --dry-run]", "usage: rs-shell [--enable | --disable | --dry-run]", vi: "cách dùng: rs-shell [--enable | --disable | --dry-run]")); 2 }
     };
     std::process::exit(code);
 }

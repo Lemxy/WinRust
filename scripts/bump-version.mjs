@@ -1,0 +1,10 @@
+import fs from 'node:fs';
+import { compare, nextVersion, version } from './lib/release.mjs';
+const toml = fs.readFileSync('Cargo.toml', 'utf8');
+const current = /^version = "([^"]+)"/m.exec(toml)[1];
+const next = process.argv[2]?.replace(/^v/, '') ?? nextVersion(current);
+version(next);
+if (compare(next, current) <= 0) throw Error('The new VN version must increase');
+fs.writeFileSync('Cargo.toml', toml.replace(/^(version = ")[^"]+"/m, `$1${next}"`));
+fs.writeFileSync('Cargo.lock', fs.readFileSync('Cargo.lock', 'utf8').replace(/(\[\[package\]\]\r?\nname = "plugin-launcher"\r?\nversion = ")[^"]+"/, `$1${next}"`));
+console.log(`VN version ${current} -> ${next}`);

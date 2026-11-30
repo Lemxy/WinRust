@@ -1,235 +1,117 @@
-<p align="center"><img src="assets/logo.svg" alt="WinRust" width="140"></p>
+# WinRust-VN
 
-<h1 align="center">WinRust</h1>
+**Giao diện Windows gọn nhẹ bằng Rust, có đầy đủ tiếng Việt.**
 
-<p align="center"><b>Your Windows, minus the bloat.</b><br>The taskbar, File Explorer, file search and Task Manager rebuilt in Rust: native, tiny and fast.</p>
+Tiếng Việt | [English](README.en.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Português](README.pt-BR.md) | [简体中文](README.zh.md)
 
-<p align="center">
-  <a href="https://github.com/Lemxy/WinRust/releases/latest"><img src="https://img.shields.io/github/v/release/Lemxy/WinRust?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
-  <a href="https://github.com/Lemxy/WinRust/releases"><img src="https://img.shields.io/github/downloads/Lemxy/WinRust/total?style=for-the-badge&label=downloads&color=0078D4" alt="Downloads"></a>
-  <a href="https://github.com/Lemxy/WinRust/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lemxy/WinRust/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=build" alt="Build"></a>
-  <a href="https://discord.gg/5H4r7kBsxP"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
-</p>
-<p align="center">
-  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?style=flat-square" alt="Windows 10 | 11 x64">
-  <img src="https://img.shields.io/badge/made%20with-Rust-B7410E?style=flat-square&logo=rust&logoColor=white" alt="Rust">
-  <img src="https://img.shields.io/badge/no-.NET%20%C2%B7%20Electron-6E5494?style=flat-square" alt="No .NET, no Electron">
-  <img src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-555?style=flat-square" alt="License">
-  <a href="https://github.com/Lemxy/WinRust/stargazers"><img src="https://img.shields.io/github/stars/Lemxy/WinRust?style=flat-square&logo=github&color=E3B341" alt="Stars"></a>
-</p>
+WinRust-VN là bản Việt hóa của [Lemxy/WinRust](https://github.com/Lemxy/WinRust), dành cho Windows 10/11 x64. Một bộ cài chứa thanh tác vụ, quản lý tệp, tìm kiếm NTFS, Trình quản lý tác vụ, Cài đặt, trình xem ảnh và công cụ dọn đĩa.
 
-<p align="center">
-  <a href="https://github.com/Lemxy/WinRust/releases/latest"><b>⬇ Download WinRust.exe</b></a> ·
-  <a href="#install">Install</a> ·
-  <a href="#what-gets-installed">What's inside</a> ·
-  <a href="#community">Community</a> ·
-  <a href="https://discord.gg/5H4r7kBsxP">Discord</a>
-</p>
+[Tải bản VN](https://github.com/iamtayky/WinRust-VN/releases) · [GitHub Actions](https://github.com/iamtayky/WinRust-VN/actions) · [Báo lỗi](https://github.com/iamtayky/WinRust-VN/issues)
 
-<p align="center">English | <a href="README.ru.md">Русский</a> | <a href="README.ja.md">日本語</a> | <a href="README.pt-BR.md">Português (Brasil)</a> | <a href="README.zh.md">简体中文</a></p>
+Nếu chưa có release, bạn có thể tải artifact `WinRust-<commit>` từ lần build thành công trong Actions hoặc tự build theo hướng dẫn bên dưới.
 
-![The WinRust bar with its settings menu, Ruby theme](docs/screenshots/taskbar.webp)
+> WinRust có thể tắt Windows Search, ẩn thanh tác vụ gốc và thay Explorer làm shell nếu bạn chọn thành phần tương ứng. Bộ cài chưa có chữ ký Authenticode nên SmartScreen có thể cảnh báo. Hãy đọc mô tả thay đổi và thử trên máy ảo trước khi thay shell. Bộ cài cố tạo điểm khôi phục trước khi thay đổi.
 
-> [!WARNING]
-> **Read this first.** WinRust turns off Windows Search, hides the taskbar and can turn off Explorer as the shell. The exe is not code-signed, so SmartScreen will warn you. A restore point is created before install, but try it on a spare machine or a VM first.
+## Các thành phần
 
-## Why WinRust
-
-<table>
-<tr>
-<td width="33%" valign="top">⚡ <b>Fast</b><br>A folder window opens in 60 ms instead of 420 ms, a search over the whole C: drive takes 45 ms (<a href="#benchmark">measurements</a>).</td>
-<td width="33%" valign="top">🪶 <b>Light</b><br>The whole shell takes 46 MB of memory, explorer.exe took 366 MB.</td>
-<td width="33%" valign="top">🦀 <b>Native</b><br>Small Win32 programs: no .NET, no Electron.</td>
-</tr>
-<tr>
-<td width="33%" valign="top">↩️ <b>Reversible</b><br>Every value is saved before it is changed and put back on uninstall. One button removes everything.</td>
-<td width="33%" valign="top">🎨 <b>Yours</b><br>Eight styles (Ruby, Terminal, Floating dock, Windows 98 and more), any colour, the bar on any edge, English, Русский, 日本語 or Português.</td>
-<td width="33%" valign="top">💬 <b>Together</b><br>Help, ideas and setups in English and Russian on <a href="https://discord.gg/5H4r7kBsxP">Discord</a>.</td>
-</tr>
-</table>
-
-## See it
-
-| Run (Win+R) | File manager |
+| Thành phần | Chức năng |
 |---|---|
-| ![Run box with recent commands](docs/screenshots/run.webp) | ![rust-explorer, Ruby theme](docs/screenshots/explorer.webp) |
+| topbar + ReShell | Thanh tác vụ, Start, đồng hồ, lịch, cài đặt nhanh và phím tắt |
+| rust-search | Tìm tệp NTFS, mở ứng dụng và chạy lệnh bằng Alt+Space |
+| rtaskmgr-win32 | Quản lý tiến trình, hiệu năng, dịch vụ và ứng dụng khởi động |
+| rust-explorer + rs-shell | Quản lý tệp, màn hình nền, sao chép, ZIP và 7z; tùy chọn thay Explorer |
+| rust-settings | Cài đặt màn hình, âm thanh, mạng, thiết bị và ngôn ngữ |
+| wiztree / rs-du | Phân tích dung lượng và dọn đĩa |
+| photoview | Xem ảnh |
+| debloat | Tắt các thành phần nền với khả năng hoàn tác |
+| purge | Xóa ứng dụng cài sẵn; không thể hoàn tác |
 
-**Task Manager** (Russian UI)
+Trình duyệt thử nghiệm `plugins/chrome-rs` chưa nằm trong bộ cài và chưa thuộc đợt Việt hóa này. Nội dung ứng dụng bên ngoài, tên thiết bị, dữ liệu người dùng và thông báo do Windows cung cấp giữ ngôn ngữ của nguồn đó.
 
-![Task Manager](docs/screenshots/task-manager.webp)
+## Cài đặt và dùng thử
 
-## Install
+1. Tải `WinRust.exe` từ **releases của WinRust-VN** và chạy với quyền quản trị.
+2. Chọn **Nhanh (đề xuất)** để cài các thành phần thông dụng, giữ Explorer và không xóa ứng dụng Windows.
+3. Hoặc chọn **Tùy chỉnh (nâng cao)** để chọn từng thành phần. Đọc cảnh báo trước khi thay Explorer, dùng debloat hoặc purge. Bỏ chọn một thành phần đã cài sẽ gỡ thành phần đó.
+4. Chờ bộ cài hoàn tất và xem kết quả từng thành phần.
 
-1. Download `WinRust.exe` from the [latest release](https://github.com/Lemxy/WinRust/releases/latest) (Windows 10/11, x64).
-2. Run it as administrator.
-3. Pick **Express (recommended)** and press **Install**: search, Task Manager, the bar, Settings, disk analysis and the photo viewer, nothing removed and Explorer left in place. Or pick **Custom (advanced)** to tick the components yourself, including `rust-explorer` (replaces the Windows Explorer shell; also the **Replace Explorer** switch behind the gear on the topbar row) and the extras. They are installed in the right order; one that fails or is skipped does not stop the others, and the last page lists each component with its result.
+Khi chưa cài, bạn có thể chọn **Dùng thử 15 phút không cần cài**. Thanh tác vụ, Start và cài đặt nhanh chạy từ thư mục tạm; kết thúc dùng thử sẽ khôi phục thanh tác vụ Windows.
 
-**Try first:** with nothing installed, the first page has **Try for 15 minutes without installing**: the bar, Start and quick settings run from a temporary folder, then close and the Windows taskbar comes back. Nothing is installed.
+Nếu Windows Search không tồn tại trên hệ thống, bước đó được bỏ qua kèm cảnh báo.
 
-Windows Search is optional: on a stripped Windows (for example a debloated LTSC image without the Windows Search service) that step is skipped with a warning instead of failing the install.
+## Ngôn ngữ
 
-If UAC asks for **another administrator's** password, the per-user settings (startup entries, scheduled tasks, PowerShell profile, search permissions) still go to the user who is signed in, not to the administrator you typed. If the installer cannot tell who that is, it stops before changing anything.
+Bản VN mặc định **Tiếng Việt** khi chưa có lựa chọn được lưu, trên mọi ngôn ngữ Windows. Nếu máy đã lưu lựa chọn như `en`, bản VN tôn trọng lựa chọn đó.
 
-**Automatic updates:** after the first install, a `WinRust-update` scheduled task (runs as SYSTEM, no UAC prompt) checks the latest release at boot and once a day. It downloads the new `WinRust.exe` (and any program a release ships on its own), checks each file against a manifest signed with the project's key (a tampered or unsigned release is refused); the new `WinRust.exe` then replaces the installed programs that differ from the ones it carries. Only files that are already installed are replaced. A running program switches to the new version the next time it starts (sign-in or reboot). Log: `%ProgramData%\plugin-launcher\install.log` (`autoupdate:` lines). To turn it off, disable the `WinRust-update` task in Task Scheduler; **Remove WinRust** deletes it.
+Bạn có thể đổi ngôn ngữ tại:
 
-**Manual update:** download the new `WinRust.exe` from the releases page, run it as administrator and press **Update** on the Express card (it reinstalls what is installed and adds what is missing), or use Custom. An existing `rust-explorer` stays ticked. Your settings and the saved original Windows values stay.
+- Danh sách ngôn ngữ ở góc bộ cài.
+- **Cài đặt thanh tác vụ → Ngôn ngữ**.
+- **Cài đặt → Cá nhân hóa → Ngôn ngữ giao diện**.
 
-The installer is in English. Its corner holds a language drop-down — English, Русский, 日本語, Português (Brasil), 简体中文; the same list sits behind the gear on the bar (**Bar settings → Language**), and rust-settings has it on its Personalization page (**Interface language**). The choice is stored in `%ProgramData%\WinRust\lang.txt` (`en`, `ru`, `ja`, `pt`, `zh`); every running WinRust program switches within a second, no restart needed (a window that builds some texts when it opens, such as menus or column headers, shows those in the new language the next time it opens).
+Lựa chọn được lưu tại `%ProgramData%\WinRust\lang.txt`, dùng mã `vi`, `en`, `ru`, `ja`, `pt` hoặc `zh`. Chấp nhận cả `vi-VN` và `vi_VN`. Các chương trình theo dõi thay đổi trong khoảng một giây. Menu hoặc tiêu đề cột được tạo khi mở sẽ đổi ở lần mở tiếp theo.
 
-## Remove
+Nếu không ghi được tệp ngôn ngữ, giao diện có thể chỉ đổi tạm trong cửa sổ hiện tại. Chạy bộ cài với quyền quản trị rồi chọn lại.
 
-- **Remove WinRust** on the installer's first page undoes everything: Windows Search, the taskbar, Explorer and the services come back.
-- Without the installer (for example, antivirus deleted it): **Settings → Apps → Installed apps → WinRust → Uninstall** does the same as Remove WinRust.
-- One plugin at a time: `plugin-launcher uninstall <plugin>` (see [Command line](#command-line)).
-- **If the screen is left without a taskbar or desktop:** press Ctrl+Alt+Del → Task Manager → Run new task → `explorer.exe`, then run the installer and press Remove WinRust.
+## Cập nhật mà vẫn giữ tiếng Việt
 
-On uninstall, `rust-explorer` restores the service startup values and the svchost grouping threshold saved before installation. Services whose startup settings were changed also return to the running or stopped state recorded before the change. Older installs can only restore the values they saved.
+WinRust-VN dùng kênh cập nhật **iamtayky/WinRust-VN**, tách khỏi release của dự án gốc. Thay đổi upstream được hợp nhất vào mã nguồn VN, kiểm tra rồi build lại; không tải đè bằng file thực thi chưa có bản dịch.
 
-## What gets installed
+Sau khi cài, tác vụ `WinRust-update` kiểm tra ở lúc khởi động và hằng ngày. Trình cập nhật kiểm tra chữ ký Ed25519 của manifest cùng SHA-256 của bộ cài, chỉ thay các chương trình đã được cài. Chương trình đang chạy dùng bản mới ở lần khởi động tiếp theo. Lựa chọn ngôn ngữ được giữ nguyên.
 
-| Plugin | What you get | What it changes in Windows |
-|---|---|---|
-| **rust-search** | File search over all NTFS drives, Alt+Space. With topbar, Win+R opens its Run mode: history, folder completion (Tab), Ctrl+Shift+Enter runs as administrator. Win+S opens the search too. Instant rows above the files: a calculator (`2+2*2`, Enter copies), Windows tools and settings by name, `kill <name>` ends a program, the commands of your mods. The **mod store** is pinned at the top of Start (or type `mods`): community mods in the WinRust mod language (hotkeys, search commands, timers, reactions to windows / battery / clipboard, widgets on the bar, text expansions; sandboxed, with permissions shown before installing), marked **✓ Checked by a moderator** when reviewed and signed ([make your own](mods/README.md)) | Disables the Windows Search service, blocks SearchHost.exe, hides the taskbar search box |
-| **rtaskmgr-win32** | Task Manager (Ctrl+Shift+Esc opens it) | `taskmgr.exe` is redirected to it (the system file is untouched). Also installs the **rs-du** disk cleaner. The **Speed** page has opt-in, reversible switches: Game / Work profiles (stop background services, close launchers or sync apps, start them again; while Game is on, background programs that keep a CPU core busy get efficiency mode), clear the memory standby cache (now, or automatically while topbar runs), block the Windows Start menu, widgets and Phone Link processes, one weekly `winget upgrade` instead of third-party updaters, Defender exclusions for build caches and game libraries, faster NTFS (no last-access times, no 8.3 names), an ad-blocking hosts file, less background work (Store apps kept out of the background, no peer-to-peer update sharing, no startup delay), and turning off virtualization-based security / memory integrity (faster games, weaker kernel protection; asks first). **Startup** also lists logon/boot tasks and third-party auto-start services, with how much each slowed the last boots (Windows' own boot log). **What's slow** shows driver time (DPC/interrupts), hung windows, slow disk and boot times. Uninstall turns all of it back |
-| **topbar** | A Windows 11-style bar: windows, clock, volume, menus | Hides the stock taskbar. Also installs **reshell** (hotkeys: Win+Ctrl+1/2/3 and Win+\` switch desktops (Win+1..9 open the bar's app buttons), Win+D shows the desktop, Win+I opens Settings, Win+E the file manager; brings the taskbar back if the bar dies), **rs-du**, and a block in your PowerShell profile (`zoxide`, `grep`=rg, `ll`=eza, `cat`=bat; does nothing if they are missing). The gear menu has short pages: Theme, Colors and transparency (any colour of the bar and the WinRust windows, the bar's opacity), Saved looks (save your own looks and switch between them), the bar (bottom / top / left / right edge, size, adjustable icon size, auto-hide, buttons at the left end like Windows 10, Start in the far left corner, a bar on every monitor, app buttons reordered by dragging) and Reset everything to defaults |
-| **rust-explorer** | A file manager with tabs, and the desktop | Folders and drives open in it; **Explorer stops being the shell** (comes back by itself if topbar fails). On fresh installs, adjusts the startup settings of InventorySvc, lfsvc and DoSvc, and the svchost grouping threshold, when their values can be backed up. Its own copier (several files at once on SSDs, unbuffered for big files, progress in the status line) and right-click **Compress to ZIP** (all cores) / **Extract here** (ZIP and 7z), our own ZIP engine; a `.zip` opens like a folder (browse, copy out, open files from it). "Show in folder" from other programs selects the file (for the common folders: Downloads, Documents, Desktop, Pictures, Music, Videos and pinned ones, also when no window is open); the mouse back / forward buttons work; right click the desktop to hide or scale its icons and text; phones and cameras show up under Portable devices (browse, open files). Requires topbar |
-| **wiztree** | A disk-usage map ("WinRust Disk" in Start) | Nothing, apart from the file and a shortcut |
-| **photoview** | A fast photo viewer | Adds it to "Open with" (it does not become the default) |
-| **rust-settings** | Settings in Rust: display (resolution, refresh rate), sound (volume), power plan and drive space, per-app volume and device choice, night light, display arrangement by dragging, network adapters, Wi-Fi on every adapter (password or 802.1X), VPN and proxy, mobile hotspot (name, password), Bluetooth, apps, Windows Update, disk cleanup, theme, about | Nothing, apart from the file and a shortcut. Win+I and the bar menus open this window instead of Windows Settings (only a few rare pages still open the system ones) |
-| **debloat** | Off: telemetry, diagnostics, Copilot, Recall, Start ads, Edge in the background | Services and registry policies; old values are saved and restored on uninstall. **Command line only:** `install debloat --yes` |
-| **purge** | Removes the bundled junk like Tiny11 does: Clipchamp, News, Weather, Xbox overlays, Teams, Cortana, Widgets, Skype and more, plus telemetry tasks | **IRREVERSIBLE, no undo.** Apps are removed for all users and from the image; the Store, Settings, Start and runtimes stay. Run `purge.exe` first: it only lists. **Command line only:** `install purge --yes` (OneDrive and Edge: `purge.exe --apply --onedrive --edge`) |
+**Đang dùng bản gốc?** Cài thủ công bản VN một lần để chuyển sang kênh và khóa xác thực VN. Bản gốc không thể tự tin cậy khóa ký mới.
 
-Every change is reversible: uninstall puts back the values that were there before.
+Nhật ký: `%ProgramData%\plugin-launcher\install.log`, các dòng `autoupdate:`. Muốn tắt tự cập nhật, vô hiệu hóa tác vụ `WinRust-update` trong Task Scheduler.
 
-## Styles
+Quy trình tự phát hành cần được bật và cấu hình secret một lần trên GitHub: xem [thiết lập phát hành VN](docs/release-vn.md). Không có secret hợp lệ thì workflow không thể phát hành bản cập nhật.
 
-The gear at the left end of the bar opens **Bar settings**; a style picked on its **Theme** page applies at once to the bar, the file manager (rust-explorer) and the search window (Alt+Space):
+## Gỡ bỏ và khôi phục
 
-| Style | Look |
-|---|---|
-| **Normal** | Windows 11 blue, the bar at the bottom |
-| **Terminal** | Green on black, Consolas, square corners |
-| **Floating dock** | A pill-shaped bar in the middle; maximized windows get the whole screen, the dock slides away over them and comes back at the bottom edge |
-| **Tiling** | A thin bar at the top, amber accent, rounded like Normal; "Tile the windows" puts the open windows side by side |
-| **White road** | Light ivory with gold: faint low-poly triangles, some traced in gold, behind the bar, its panels and rust-settings |
-| **Ruby** | Deep garnet with a bright ruby accent: a smooth top-to-bottom gradient with a soft gloss, behind the bar and its panels |
-| **Windows 98** (BETA) | Classic grey with a navy accent, square corners, Tahoma. Colours, corners and font only: no 3D bevels yet |
-| **Windows 7** (BETA) | Aero-like glass blue with white text |
+- Chạy bộ cài, chọn **Gỡ WinRust** để khôi phục Windows Search, thanh tác vụ, Trình quản lý tác vụ gốc và Explorer theo dữ liệu đã sao lưu.
+- Hoặc mở **Cài đặt Windows → Ứng dụng → Ứng dụng đã cài → WinRust → Gỡ cài đặt**.
+- Có thể gỡ riêng từng thành phần bằng dòng lệnh bên dưới.
 
-The gear menu also sets the bar position (bottom, top, left or right: a side bar shows icons only and the panels open next to it), icon size, and auto-hide. Ctrl+Alt+T tiles the open windows.
+Nếu không có thanh tác vụ hoặc màn hình nền: nhấn **Ctrl+Alt+Del → Trình quản lý tác vụ → Chạy tác vụ mới**, chạy `explorer.exe`, sau đó mở bộ cài để gỡ WinRust.
 
-The choice is stored in `%ProgramData%\WinRust\style.txt`.
+Các ứng dụng bị `purge` xóa vĩnh viễn không được khôi phục khi gỡ WinRust; cần cài lại từ Store hoặc winget.
 
-## Benchmark
+## Build và kiểm tra
 
-One-off measurements on one machine (Windows 11 IoT Enterprise 10.0.26300, RTX 4060 Laptop, NTFS). Treat them as orders of magnitude, not lab numbers.
+Cần Windows x64, Rust stable MSVC, Visual Studio C++ Build Tools cùng Windows SDK, và Node.js 22 trở lên cho các script kiểm tra. Dùng Developer PowerShell của Visual Studio.
 
-| What | Windows | WinRust | Difference |
-|---|---|---|---|
-| File search (rust-search over all of C: vs `dir /s` over one folder) | 8,340 ms | 45 ms | **185×** · 99.5% faster |
-| Same vs `Get-ChildItem -Recurse` | 16,200 – 28,600 ms | 45 ms | **360–636×** · 99.7–99.8% faster |
-| Open a folder window (rust-explorer, median of 5 runs) | 420 ms | 60 ms | **7×** · 86% faster |
-| Shell memory (topbar + rust-explorer + rs-shell + reshell vs explorer.exe) | 366 MB | 46 MB | **8×** · 87% less |
-| Same, plus the search index (53 MB) | 366 MB | 99 MB | **3.7×** · 73% less |
-| File manager binary size (now with ZIP and 7z inside) | 3,280 KB | 1,179 KB | **2.8×** · 64% smaller |
-| Task manager binary size | 5,791 KB | 954 KB | **6×** · 84% smaller |
-| Idle CPU of the bar (topbar after optimization, % of one core) | 0.00–0.10% (explorer) | 0.05–0.10% | on par with Explorer |
-| Copy 5,000 small files, ~160 MB (rust-explorer: IFileOperation, Explorer's engine, vs its own copier) | 16.3 s | 2.3 s | **7×** · 86% faster |
-| Copy one 1 GB file (same) | 0.58 s | 0.60 s | equal |
-| Pack the same 5,000 files into ZIP (`Compress-Archive` vs rust-explorer's Compress to ZIP) | 48.4 s | 0.75 s | **64×** · 98% faster |
-
-In short: **64–99% faster or smaller in the size/speed tests, equal on idle CPU and on copying one big file.** Caveats: rs searches a ready-made MFT index (it pays 53 MB of memory for that), while `dir` and PowerShell walk the disk from scratch; explorer.exe was still running with its windows during the test, so the memory gain is slightly overstated; Windows Search and the stock Task Manager were not compared. The copy and ZIP runs (`cargo test -p rust-explorer --release bench -- --ignored`) were single runs on data that was just written, so both sides read from the memory cache; our ZIP was slightly bigger (0.9 MB vs 0.7 MB) because each file is compressed on its own core.
-
-### Background load
-
-The programs that stay running, before and after the event-driven rework of v0.5.7, on the same machine: CPU time used over 60 s of an idle desktop (the process's `TotalProcessorTime`), private memory and open handles. "Before" is the build that was installed just before the rework.
-
-| Program | Idle CPU before | Idle CPU after | Private memory before | after | Handles before | after |
-|---|---|---|---|---|---|---|
-| topbar | 6.3 ms/s (0.63% of a core) | 0.5 ms/s (0.05%) | 9.2 MB | 7.7 MB | 459 | 426 |
-| rs-launcher (Alt+Space, hidden) | 6.3 ms/s (0.63%) | 0 | 12.7 MB | 1.4 MB | 800 | 110 |
-| rs-shell | 2.1 ms/s (0.21%) | 0 | 1.2 MB | 1.3 MB | 95 | 102 |
-| rs (search index service) | 0 | 0.26 ms/s | 59.6 MB | 56.7 MB | 70 | 70 |
-
-What changed: the bar follows window events instead of listing every window twice a second, and draws its background once instead of on every frame; rs-launcher no longer refreshes the whole process list every 2 s; rs-shell stopped starting reg.exe and taking process snapshots. The idle-CPU row of the table above was measured another way, before this work.
-
-## Community
-
-<p align="center">
-  <a href="https://discord.gg/5H4r7kBsxP"><img src="https://img.shields.io/badge/Discord-WinRust%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord" height="42"></a>
-</p>
-<p align="center">Questions, help, ideas and your setups: chat with other users and the developer, in English and Russian.</p>
-
-- **Found a bug or want a feature?** [Open an issue](https://github.com/Lemxy/WinRust/issues/new). Say your Windows version and which plugins are installed; if the installer is involved, attach the end of `%ProgramData%\plugin-launcher\install.log`. English or Russian are both fine.
-- **Pull requests are welcome.** One fix or one feature per PR, built and tested (`cargo test --workspace`). Big PRs that mix many changes are hard to review and get closed.
-- **Translations** live in the code: the `t!` / `tf!` macros in `common/`. A new language means adding it there and to every text.
-
----
-
-## For developers
-
-### Layout
-```
-src/            the installer (plugin-launcher.exe)
-  main.rs         the plugin table PLUGINS: name, texts, install/uninstall pair, icon
-  install/        what each plugin changes and how it is undone (one file per plugin)
-  cli.rs, ui.rs   the command line and the window; both call the same install functions
-common/         winrust-common: language switch (t!/tf!: English, Russian, Japanese, Brazilian Portuguese), UI styles and palettes, reg.exe output parser, NTFS MFT reader
-plugins/        sources of every plugin, each its own crate
-ReShell/        reshell (desktop hotkeys, topbar safety net), ships with topbar
-payload.txt     the exes embedded into the installer, and where the build puts them
-payload/        those exes once built (not in git)
-scripts/        build, update, release
-```
-Everything is one cargo workspace (one `Cargo.lock`, every exe in `target\release`). `plugins/rust-search` and `plugins/chrome-rs` build separately because they need `panic = "unwind"` (see `Cargo.toml`).
-
-### Adding a language
-`t!("русский", "english", ja: "日本語", pt: "português", zh: "中文")` and `tf!(…)` return each text in the current language (without `ja:`/`pt:`/`zh:` those languages show the English one). The languages are the `Lang` enum in `common/src/lib.rs`.
-
-### Build
-Needs Windows x64, Rust stable (1.85+) with the MSVC toolchain.
 ```powershell
+git clone https://github.com/iamtayky/WinRust-VN.git
+cd WinRust-VN
+git remote add upstream https://github.com/Lemxy/WinRust.git
+node --test scripts/check-translations.test.mjs scripts/release.test.mjs scripts/maintenance.test.mjs
+node scripts/check-translations.mjs
+node scripts/check-release-config.mjs
 powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
-```
-Result: `target\release\plugin-launcher.exe`, with every plugin inside. Close a running installer first. Tests: `cargo test --workspace` (and `cargo test` in `plugins\rust-search`). CI runs the same on every push (`.github/workflows/build.yml`).
-
-| Script | What it does |
-|---|---|
-| `build-all.ps1` | everything: plugins → `payload\` → installer |
-| `build-plugins.ps1` | plugins only → `payload\` (no installer rebuild) |
-| `update-plugin.ps1 <plugin>` | rebuild and reinstall one installed plugin without rebuilding the installer (asks for admin via UAC) |
-| `user-mode.ps1`, `dev-update.ps1` | developer mode: run topbar, rust-explorer, rs-shell and reshell from `%LOCALAPPDATA%` on top of Explorer, swap them without admin |
-| `bench.ps1` | the search and Task Manager benchmark |
-| `publish.ps1`, `release.ps1` | commit and push; GitHub release with `WinRust.exe` |
-
-### Command line
-From a terminal **with administrator rights**:
-```
-plugin-launcher list
-plugin-launcher install <plugin>... --yes (one or more names, or `all` for the default components; without --yes it only prints warnings)
-plugin-launcher update <plugin>|all        (reinstall from payload\ next to the exe)
-plugin-launcher uninstall <plugin>
-plugin-launcher rollback --yes           (remove everything)
-plugin-launcher try [minutes]            (the bar for 15 min from a temporary folder, then everything as it was)
-plugin-launcher autoupdate               (one update check now: what the WinRust-update task runs)
+cargo test --workspace
+cargo test --manifest-path plugins/rust-search/Cargo.toml
 ```
 
-To include `rust-explorer` in a fresh bulk install, run `plugin-launcher install all rust-explorer --yes`. If `topbar` is already installed, you can install `rust-explorer` on its own.
-Several plugins in one command are installed in the table's order (topbar before rust-explorer); one that fails does not stop the rest. Exit codes: 0 success, 1 error (at least one plugin failed), 2 bad arguments or no `--yes`. With no arguments the window opens. Install log: `%ProgramData%\plugin-launcher\install.log`.
+Kết quả: `target\release\plugin-launcher.exe`, chứa toàn bộ chương trình trong `payload.txt`. Đổi tên bản phân phối thành `WinRust.exe`. Không cần cài chương trình để chạy build và unit test.
 
-### Adding a plugin
-1. A crate in `plugins/<name>`, added to `members` in the root `Cargo.toml`.
-2. A line in `payload.txt`.
-3. `src/install/<name>.rs` with an install/uninstall pair (and a `mod` line in `src/install/mod.rs`). Save the original values before changing anything, so uninstall can put them back.
-4. An entry in `PLUGINS` (`src/main.rs`). The window, its height and the command line pick it up on their own.
+Nếu workspace có Rust/C++ cài riêng trong `.tools`, dùng `powershell -ExecutionPolicy Bypass -File scripts\with-toolchain.ps1` để build; thêm `test --workspace` hoặc `test --manifest-path plugins/rust-search/Cargo.toml` vào cuối lệnh để chạy test. Script chỉ đặt môi trường cho tiến trình hiện tại, không thay PATH hệ thống.
 
-## License
+`plugins/rust-search` có Cargo workspace riêng vì cần `panic = "unwind"`. Script build toàn bộ đã xử lý phần này. `chrome-rs` không được build trong bộ cài.
 
-Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
+## Đóng góp bản dịch
 
----
+Chuỗi dịch nằm trong mã Rust, dùng cơ chế hiện có:
 
-<p align="center">
-  <img src="assets/logo.svg" alt="" width="42"><br>
-  <sub>Made with Rust · <a href="https://discord.gg/5H4r7kBsxP">Discord</a> · <a href="https://github.com/Lemxy/WinRust/issues/new">Report a bug</a> · Star the repo if WinRust helps you</sub>
-</p>
+```rust
+t!("Открыть", "Open", vi: "Mở")
+tf!("{} файлов", "{} files", vi: "{} tệp", count)
+```
+
+Giữ các nhánh `ja:`, `pt:`, `zh:` hiện có và thêm `vi:` phía sau. Giữ nguyên tên, số lượng và kiểu tham số định dạng. Tên lệnh, đường dẫn, giao thức và khóa cấu hình không được dịch.
+
+Mọi bộ chọn dùng `Lang::ALL`. CI chặn phát hành khi có lời gọi dịch thiếu nhánh `vi:` hoặc tham số định dạng không khớp. Khi upstream thêm chuỗi mới, cần bổ sung tiếng Việt rồi chạy lại workflow đồng bộ nếu kiểm tra chưa đạt.
+
+[Danh sách kiểm tra giao diện và cập nhật](docs/qa-vn.md) dành cho người kiểm thử; build và unit test không thay thế việc kiểm tra trên máy ảo Windows.
+
+## Giấy phép và tác giả
+
+WinRust-VN dựa trên công sức của tác giả và cộng đồng [WinRust](https://github.com/Lemxy/WinRust). Giữ nguyên giấy phép kép [MIT](LICENSE-MIT) / [Apache-2.0](LICENSE-APACHE) và [danh sách người đóng góp](CONTRIBUTORS.md).

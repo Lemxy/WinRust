@@ -5,3 +5,7 @@ target/
 *.log
 .claude/
 CLAUDE.md
+/.tools/
+/.serena/
+/release/
+*.key

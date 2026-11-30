@@ -148,15 +148,15 @@ pub fn installed(file: &str) -> bool {
 pub fn install(file: &str, text: &str) -> Result<Vec<Mod>, String> {
     let mods = parse(text);
     if !safe_file(file) || (mods.is_empty() && !file.ends_with(".rhai")) {
-        return Err(format!("{file}: not a mod"));
+        return Err(crate::tf!("{file}: not a mod", "{file}: not a mod", vi: "{file}: không phải mod"));
     }
-    let d = dir().ok_or("no APPDATA")?;
+    let d = dir().ok_or(crate::t!("no APPDATA", "no APPDATA", vi: "không có APPDATA"))?;
     std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join(file), text)).map_err(|e| e.to_string())?;
     Ok(mods)
 }
 
 pub fn remove(file: &str) -> Result<(), String> {
-    let d = dir().filter(|_| safe_file(file)).ok_or("bad name")?;
+    let d = dir().filter(|_| safe_file(file)).ok_or(crate::t!("bad name", "bad name", vi: "tên không hợp lệ"))?;
     std::fs::remove_file(d.join(file)).map_err(|e| e.to_string())
 }
 

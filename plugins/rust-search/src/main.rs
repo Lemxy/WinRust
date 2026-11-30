@@ -198,8 +198,7 @@ fn open_volume(drive: char) -> Result<HANDLE, String> {
         CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut())
     };
     if h == INVALID_HANDLE_VALUE {
-        return Err(format!(
-            "cannot open {drive}: (error {}). Run from an elevated (admin) shell; volume must be NTFS.",
+        return Err(winrust_common::tf!("cannot open {drive}: (error {}). Run from an elevated (admin) shell; volume must be NTFS.", "cannot open {drive}: (error {}). Run from an elevated (admin) shell; volume must be NTFS.", vi: "không mở được {drive}: (lỗi {}). Hãy chạy với quyền quản trị; ổ đĩa phải là NTFS.",
             unsafe { GetLastError() }
         ));
     }
@@ -249,7 +248,7 @@ fn scan(h: HANDLE) -> Result<Index, String> {
             return if e == ERROR_HANDLE_EOF {
                 idx.shrink();
                 Ok(idx)
-            } else { Err(format!("FSCTL_ENUM_USN_DATA failed (error {e})")) };
+            } else { Err(winrust_common::tf!("FSCTL_ENUM_USN_DATA failed (error {e})", "FSCTL_ENUM_USN_DATA failed (error {e})", vi: "FSCTL_ENUM_USN_DATA thất bại (lỗi {e})")) };
         }
         let b = &buf[..n as usize];
         med.StartFileReferenceNumber = u64::from_le_bytes(b[..8].try_into().unwrap());
@@ -270,14 +269,14 @@ fn journal(h: HANDLE) -> Result<USN_JOURNAL_DATA_V0, String> {
     }
     let err = unsafe { GetLastError() };
     if err != ERROR_JOURNAL_NOT_ACTIVE {
-        return Err(format!("USN journal not available (error {err})"));
+        return Err(winrust_common::tf!("USN journal not available (error {err})", "USN journal not available (error {err})", vi: "không có nhật ký USN (lỗi {err})"));
     }
     // A drive nobody asked for one yet (a games or data disk) has none and the search used to give up on it. Made with
     // Windows' own default size (32 MB, grown 8 MB at a time), as its indexer would; nothing else on the drive changes.
     let create = CREATE_USN_JOURNAL_DATA { MaximumSize: 32 << 20, AllocationDelta: 8 << 20 };
     let made = unsafe { DeviceIoControl(h, FSCTL_CREATE_USN_JOURNAL, &create as *const _ as _, size_of::<CREATE_USN_JOURNAL_DATA>() as u32, ptr::null_mut(), 0, &mut n, ptr::null_mut()) != 0 };
     if !made || !query(&mut j, &mut n) {
-        return Err(format!("USN journal not available and could not be made (error {})", unsafe { GetLastError() }));
+        return Err(winrust_common::tf!("USN journal not available and could not be made (error {})", "USN journal not available and could not be made (error {})", vi: "không có và không tạo được nhật ký USN (lỗi {})", unsafe { GetLastError() }));
     }
     Ok(j)
 }
@@ -310,7 +309,7 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
             DeviceIoControl(h, FSCTL_READ_USN_JOURNAL, &rd as *const _ as _, size_of::<READ_USN_JOURNAL_DATA_V0>() as u32, buf.as_mut_ptr() as _, buf.len() as u32, &mut n, ptr::null_mut())
         };
         if ok == 0 {
-            eprintln!("journal read failed (error {}); rebuilding the index", unsafe { GetLastError() });
+            eprintln!("{}", winrust_common::tf!("journal read failed (error {}); rebuilding the index", "journal read failed (error {}); rebuilding the index", vi: "đọc nhật ký thất bại (lỗi {}); đang tạo lại chỉ mục", unsafe { GetLastError() }));
             unsafe { CloseHandle(h) };
             return;
         }
@@ -346,11 +345,11 @@ fn maintain(drive: char, sh: Arc<Mutex<Shared>>) {
             }) {
                 Ok((idx, j)) => {
                     *sh.lock().unwrap() = Shared { idx, jid: j.UsnJournalID, usn: j.NextUsn, dirty: true };
-                    eprintln!("index rebuilt");
+                    eprintln!("{}", winrust_common::tf!("index rebuilt", "index rebuilt", vi: "đã tạo lại chỉ mục"));
                     break;
                 }
                 Err(e) => {
-                    eprintln!("rebuild failed: {e}; retrying in 30s");
+                    eprintln!("{}", winrust_common::tf!("rebuild failed: {e}; retrying in 30s", "rebuild failed: {e}; retrying in 30s", vi: "tạo lại thất bại: {e}; thử lại sau 30 giây"));
                     thread::sleep(Duration::from_secs(30));
                 }
             }
@@ -386,7 +385,7 @@ fn save(drive: char, sh: &Mutex<Shared>) {
     });
     match r {
         Ok(()) => g.dirty = false,
-        Err(e) => eprintln!("cannot save index to {}: {e}", path.display()),
+        Err(e) => eprintln!("{}", winrust_common::tf!("cannot save index to {}: {e}", "cannot save index to {}: {e}", vi: "không lưu được chỉ mục vào {}: {e}", path.display())),
     }
 }
 
@@ -481,7 +480,7 @@ fn render(idx: &Index, drive: char, terms: &[String]) -> String {
         out.push('\n');
     }
     if total > SHOW {
-        out += &format!("... {} more\n", total - SHOW);
+        out += &winrust_common::tf!("... {} more\n", "... {} more\n", vi: "... và {} mục khác\n", total - SHOW);
     }
     out
 }
@@ -493,7 +492,7 @@ fn pipe_security(allow: Option<&str>) -> Result<Option<SECURITY_ATTRIBUTES>, Str
     let mut sd = ptr::null_mut();
     let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, ptr::null_mut()) };
     if ok == 0 {
-        return Err(format!("bad --allow SID (error {})", unsafe { GetLastError() }));
+        return Err(winrust_common::tf!("bad --allow SID (error {})", "bad --allow SID (error {})", vi: "SID --allow không hợp lệ (lỗi {})", unsafe { GetLastError() }));
     }
     // sd is intentionally never freed: it lives as long as the pipe, i.e. the process
     Ok(Some(SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 }))
@@ -526,7 +525,7 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
         CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 16, 1 << 16, 0, sa.as_ref().map_or(ptr::null(), |s| s as *const _))
     };
     if pipe == INVALID_HANDLE_VALUE {
-        return Err(format!("cannot create pipe (error {}); is a server already running?", unsafe { GetLastError() }));
+        return Err(winrust_common::tf!("cannot create pipe (error {}); is a server already running?", "cannot create pipe (error {}); is a server already running?", vi: "không tạo được pipe (lỗi {}); dịch vụ đã chạy?", unsafe { GetLastError() }));
     }
     loop {
         let ok = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
@@ -568,7 +567,7 @@ fn ps(script: &str) -> Result<String, String> {
     let o = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
-        .map_err(|e| format!("cannot run powershell: {e}"))?;
+        .map_err(|e| winrust_common::tf!("cannot run powershell: {e}", "cannot run powershell: {e}", vi: "không chạy được powershell: {e}"))?;
     if o.status.success() {
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     } else {
@@ -592,19 +591,19 @@ fn install() -> Result<(), String> {
         }
     };
     if !winrust_common::reg::valid_sid(&sid) {
-        return Err(format!("cannot determine your SID from: {who}"));
+        return Err(winrust_common::tf!("cannot determine your SID from: {who}", "cannot determine your SID from: {who}", vi: "không xác định được SID của bạn từ: {who}"));
     }
     let drives = fixed_ntfs_drives();
     if drives.is_empty() {
-        return Err("no fixed NTFS drives found".into());
+        return Err(winrust_common::t!("no fixed NTFS drives found", "no fixed NTFS drives found", vi: "không tìm thấy ổ NTFS cố định").into());
     }
     let _ = ps(&format!("Get-ScheduledTask -TaskName '{TASK}*' -ErrorAction SilentlyContinue | Stop-ScheduledTask; Start-Sleep 1"));
     let dir = install_dir();
     let dst = dir.join("rs.exe");
     let me = env::current_exe().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e} (run as admin)", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| winrust_common::tf!("{}: {e} (run as admin)", "{}: {e} (run as admin)", vi: "{}: {e} (hãy chạy với quyền quản trị)", dir.display()))?;
     if me.canonicalize().ok() != dst.canonicalize().ok() {
-        std::fs::copy(&me, &dst).map_err(|e| format!("copy to {}: {e}", dst.display()))?;
+        std::fs::copy(&me, &dst).map_err(|e| winrust_common::tf!("copy to {}: {e}", "copy to {}: {e}", vi: "sao chép tới {}: {e}", dst.display()))?;
     }
     let list = drives.iter().map(|d| format!("'{d}'")).collect::<Vec<_>>().join(",");
     ps(&format!(
@@ -619,7 +618,7 @@ fn install() -> Result<(), String> {
         exe = dst.display()
     ))?;
     let names: Vec<String> = drives.iter().map(|d| format!("{d}:")).collect();
-    println!("installed to {} for {} and started; runs at every boot. Query with: rs <term>", dst.display(), names.join(" "));
+    println!("{}", winrust_common::tf!("installed to {} for {} and started; runs at every boot. Query with: rs <term>", "installed to {} for {} and started; runs at every boot. Query with: rs <term>", vi: "đã cài vào {} cho {} và khởi chạy; chạy mỗi lần khởi động. Tìm bằng: rs <term>", dst.display(), names.join(" ")));
     Ok(())
 }
 
@@ -655,6 +654,7 @@ fn serve_log(drive: char) {
 }
 
 fn main() {
+    winrust_common::utf8_console();
     let mut args: Vec<String> = env::args().skip(1).collect();
     let (mut drive, mut explicit) = ('C', None);
     if args.first().map(|a| a == "-d").unwrap_or(false) && args.len() >= 2 {
@@ -683,7 +683,7 @@ fn main() {
     let q = args.join(" ");
     let terms = split_terms(&q);
     if terms.is_empty() {
-        eprintln!("usage: rs [-d X] <term>...   |   rs [-d X] --serve");
+        eprintln!("{}", winrust_common::tf!("usage: rs [-d X] <term>...   |   rs [-d X] --serve", "usage: rs [-d X] <term>...   |   rs [-d X] --serve", vi: "cách dùng: rs [-d X] <term>...   |   rs [-d X] --serve"));
         std::process::exit(2);
     }
 
@@ -696,7 +696,7 @@ fn main() {
                 print!("{out}");
             }
             Some(Err(e)) => {
-                eprintln!("cannot reach the {d}: service: {e}");
+                eprintln!("{}", winrust_common::tf!("cannot reach the {d}: service: {e}", "cannot reach the {d}: service: {e}", vi: "không kết nối được dịch vụ ổ {d}: {e}"));
                 std::process::exit(1);
             }
             None => {}
@@ -712,7 +712,7 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(1);
         });
-        eprintln!("no server running; indexed {} entries on {d}: in {:?}", idx.len(), t.elapsed());
+        eprintln!("{}", winrust_common::tf!("no server running; indexed {} entries on {d}: in {:?}", "no server running; indexed {} entries on {d}: in {:?}", vi: "không có dịch vụ chạy; đã lập chỉ mục {} mục trên {d}: trong {:?}", idx.len(), t.elapsed()));
         print!("{}", render(&idx, d, &terms));
     }
 }

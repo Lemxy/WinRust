@@ -1,0 +1,73 @@
+name: Sync upstream and release VN
+on:
+  schedule:
+    - cron: '17 1 * * *' # 08:17 Vietnam time
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vn-maintenance
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+      head: ${{ steps.sync.outputs.head }}
+      base: ${{ steps.sync.outputs.base }}
+      pr: ${{ steps.sync.outputs.pr }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/sync-upstream.mjs
+  validate:
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.prepare.outputs.head }}
+  merge:
+    needs: [prepare, validate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      commit: ${{ steps.merge.outputs.commit }}
+    steps:
+      - id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ needs.prepare.outputs.base }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr }}
+        run: |
+          CURRENT=$(gh api repos/iamtayky/WinRust-VN/git/ref/heads/main --jq .object.sha)
+          test "$CURRENT" = "$BASE_SHA"
+          gh pr merge "$PR_NUMBER" --repo iamtayky/WinRust-VN --merge --match-head-commit "$HEAD_SHA"
+          COMMIT=$(gh pr view "$PR_NUMBER" --repo iamtayky/WinRust-VN --json mergeCommit --jq .mergeCommit.oid)
+          test -n "$COMMIT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+  release:
+    needs: merge
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      ref: ${{ needs.merge.outputs.commit }}
+    secrets:
+      WINRUST_SIGNING_KEY_HEX: ${{ secrets.WINRUST_SIGNING_KEY_HEX }}

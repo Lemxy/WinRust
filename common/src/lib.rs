@@ -1,8 +1,8 @@
 //! Code shared by the WinRust programs: the language switch (`t!`, `tf!`, `lang!`, `en!`), the NTFS MFT reader, Win+D.
 //! Use it with `#[macro_use] extern crate winrust_common;` at the crate root.
 //!
-//! The language of %ProgramData%\WinRust\lang.txt ("en", "ru", "ja", "pt" or "zh", written by the language list in the
-//! installer and in rust-settings); until one is picked, the Windows display language (English if untranslated).
+//! The language of %ProgramData%\WinRust\lang.txt (en/ru/ja/pt/zh/vi), written by the language pickers.
+//! This VN distribution defaults to Vietnamese until a choice is saved.
 //! Every program follows a switch live: the file is read again at most once a second, and the switch broadcasts the
 //! "style changed" message (`style::msg()`, which makes windows repaint and re-read it at once).
 use std::{
@@ -51,7 +51,7 @@ pub fn reveal(path: &str) {
     };
 }
 
-/// The UI languages. The Windows display language by default (English if untranslated); the choice lives in %ProgramData%\WinRust\lang.txt.
+/// The UI languages. Append new variants to preserve the cached numeric IDs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
     En,
@@ -59,9 +59,12 @@ pub enum Lang {
     Ja,
     Pt,
     Zh,
+    Vi,
 }
 
 impl Lang {
+    pub const ALL: [Lang; 6] = [Lang::En, Lang::Ru, Lang::Ja, Lang::Pt, Lang::Zh, Lang::Vi];
+
     /// The name of the language in itself (for the switch button).
     pub fn name(self) -> &'static str {
         match self {
@@ -70,6 +73,7 @@ impl Lang {
             Lang::Ja => "日本語",
             Lang::Pt => "Português",
             Lang::Zh => "简体中文",
+            Lang::Vi => "Tiếng Việt",
         }
     }
     /// The language after this one: the switch button goes round them.
@@ -79,11 +83,12 @@ impl Lang {
             Lang::Ru => Lang::Ja,
             Lang::Ja => Lang::Pt,
             Lang::Pt => Lang::Zh,
-            Lang::Zh => Lang::En,
+            Lang::Zh => Lang::Vi,
+            Lang::Vi => Lang::En,
         }
     }
     fn code(self) -> &'static str {
-        ["en", "ru", "ja", "pt", "zh"][self as usize]
+        ["en", "ru", "ja", "pt", "zh", "vi"][self as usize]
     }
     /// The language of a code or a lang.txt line (`en`, `ru`, `ja`, `pt`, `zh`; `zh-CN` and `zh_CN` work too).
     pub fn parse(s: &str) -> Lang {
@@ -93,6 +98,7 @@ impl Lang {
             Some("ja") => Lang::Ja,
             Some("pt") => Lang::Pt,
             Some("zh") => Lang::Zh,
+            Some("vi") => Lang::Vi,
             _ => Lang::En,
         }
     }
@@ -116,8 +122,9 @@ pub fn lang() -> Lang {
         2 => Lang::Ja,
         3 => Lang::Pt,
         4 => Lang::Zh,
+        5 => Lang::Vi,
         _ => {
-            let l = file().and_then(|f| std::fs::read_to_string(f).ok()).map_or_else(system_lang, |s| Lang::parse(&s));
+            let l = saved_language(file().and_then(|f| std::fs::read_to_string(f).ok()).as_deref());
             LANG.store(l as u8, Relaxed);
             LANG_AT.store(now_ms(), Relaxed);
             l
@@ -125,19 +132,20 @@ pub fn lang() -> Lang {
     }
 }
 
-/// Until a language is picked (no lang.txt yet, e.g. the installer's first start): the Windows display language,
-/// English when we have no translation for it (#172).
-fn system_lang() -> Lang {
-    lang_of_langid(unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() })
+/// Respect an existing choice; a fresh VN install uses Vietnamese on every Windows locale.
+fn saved_language(saved: Option<&str>) -> Lang {
+    saved.map(Lang::parse).unwrap_or(Lang::Vi)
 }
 
 /// The language of a Windows LANGID, by its primary language (the low 10 bits).
+#[cfg(test)]
 fn lang_of_langid(id: u16) -> Lang {
     match id & 0x3FF {
         0x19 => Lang::Ru,
         0x11 => Lang::Ja,
         0x16 => Lang::Pt,
         0x04 => Lang::Zh,
+        0x2a => Lang::Vi,
         _ => Lang::En,
     }
 }
@@ -151,6 +159,7 @@ fn langid_maps_to_ui_language() {
     assert_eq!(lang_of_langid(0x0804), Lang::Zh); // zh-CN
     assert_eq!(lang_of_langid(0x0409), Lang::En);
     assert_eq!(lang_of_langid(0x0405), Lang::En); // cs-CZ: no translation yet
+    assert_eq!(lang_of_langid(0x042a), Lang::Vi);
 }
 
 fn now_ms() -> u64 {
@@ -197,7 +206,7 @@ macro_rules! en {
     };
 }
 
-/// `dot!()`: true where the decimal separator is a dot (English, Japanese, Chinese); Russian and Portuguese use a comma.
+/// `dot!()`: true where the decimal separator is a dot; Russian, Portuguese and Vietnamese use a comma.
 #[macro_export]
 macro_rules! dot {
     () => {
@@ -205,10 +214,13 @@ macro_rules! dot {
     };
 }
 
-/// `t!("русский", "english", ja: "日本語", pt: "português", zh: "中文")`: a text in the current language.
-/// Without `ja:`/`pt:`/`zh:` those languages show the English text.
+/// `t!("русский", "english", ja: "日本語", pt: "português", zh: "中文", vi: "tiếng Việt")`.
+/// Legacy calls without a translation fall back to English; VN's coverage check requires vi: in application code.
 #[macro_export]
 macro_rules! t {
+    ($ru:expr, $en:expr, $(ja: $ja:expr,)? $(pt: $pt:expr,)? $(zh: $zh:expr,)? vi: $vi:expr $(,)?) => {
+        $crate::text_for!($crate::lang!(), $ru, $en, $(ja: $ja,)? $(pt: $pt,)? $(zh: $zh,)? vi: $vi)
+    };
     ($ru:expr, $en:expr, ja: $ja:expr, pt: $pt:expr, zh: $zh:expr $(,)?) => {
         match $crate::lang!() {
             $crate::Lang::Ru => $ru,
@@ -216,6 +228,7 @@ macro_rules! t {
             $crate::Lang::Ja => $ja,
             $crate::Lang::Pt => $pt,
             $crate::Lang::Zh => $zh,
+            $crate::Lang::Vi => $en,
         }
     };
     ($ru:expr, $en:expr, ja: $ja:expr, pt: $pt:expr $(,)?) => {
@@ -225,6 +238,7 @@ macro_rules! t {
             $crate::Lang::Ja => $ja,
             $crate::Lang::Pt => $pt,
             $crate::Lang::Zh => $en,
+            $crate::Lang::Vi => $en,
         }
     };
     ($ru:expr, $en:expr, zh: $zh:expr $(,)?) => {
@@ -239,10 +253,14 @@ macro_rules! t {
     };
 }
 
-/// `tf!("русский {}", "english {}", ja: "日本語 {}", pt: "português {}", zh: "中文 {}", args...)`: format! in the current
-/// language (all templates are checked at compile time). Without `ja:`/`pt:`/`zh:` those languages use the English one.
+/// `tf!("русский {}", "english {}", vi: "tiếng Việt {}", args...)`: format! in the current language.
+/// All supplied templates are checked at compile time, including Vietnamese.
 #[macro_export]
 macro_rules! tf {
+    ($ru:literal, $en:literal, $(ja: $ja:literal,)? $(pt: $pt:literal,)? $(zh: $zh:literal,)? vi: $vi:literal $(, $a:expr)* $(,)?) => {
+        $crate::format_for!($crate::lang!(), ($($a),*), $ru, $en,
+            $(ja: $ja,)? $(pt: $pt,)? $(zh: $zh,)? vi: $vi)
+    };
     ($ru:literal, $en:literal, ja: $ja:literal, pt: $pt:literal, zh: $zh:literal $(, $a:expr)* $(,)?) => {
         match $crate::lang!() {
             $crate::Lang::Ru => format!($ru $(, $a)*),
@@ -250,6 +268,7 @@ macro_rules! tf {
             $crate::Lang::Ja => format!($ja $(, $a)*),
             $crate::Lang::Pt => format!($pt $(, $a)*),
             $crate::Lang::Zh => format!($zh $(, $a)*),
+            $crate::Lang::Vi => format!($en $(, $a)*),
         }
     };
     ($ru:literal, $en:literal, ja: $ja:literal, pt: $pt:literal $(, $a:expr)* $(,)?) => {
@@ -259,6 +278,7 @@ macro_rules! tf {
             $crate::Lang::Ja => format!($ja $(, $a)*),
             $crate::Lang::Pt => format!($pt $(, $a)*),
             $crate::Lang::Zh => format!($en $(, $a)*),
+            $crate::Lang::Vi => format!($en $(, $a)*),
         }
     };
     ($ru:literal, $en:literal, zh: $zh:literal $(, $a:expr)* $(,)?) => {
@@ -270,6 +290,38 @@ macro_rules! tf {
     };
     ($ru:literal, $en:literal $(, $a:expr)* $(,)?) => {
         if $crate::lang!() == $crate::Lang::Ru { format!($ru $(, $a)*) } else { format!($en $(, $a)*) }
+    };
+}
+
+/// Explicit-language selector shared by the macros and deterministic tests.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! text_for {
+    ($lang:expr, $ru:expr, $en:expr, $(ja: $ja:expr,)? $(pt: $pt:expr,)? $(zh: $zh:expr,)? vi: $vi:expr $(,)?) => {
+        match $lang {
+            $crate::Lang::Ru => $ru,
+            $crate::Lang::Vi => $vi,
+            $($crate::Lang::Ja => $ja,)?
+            $($crate::Lang::Pt => $pt,)?
+            $($crate::Lang::Zh => $zh,)?
+            _ => $en,
+        }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! format_text {
+    ($text:literal, ($($arg:expr),*)) => { format!($text $(, $arg)*) };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! format_for {
+    ($lang:expr, $args:tt, $ru:literal, $en:literal, $(ja: $ja:literal,)? $(pt: $pt:literal,)? $(zh: $zh:literal,)? vi: $vi:literal $(,)?) => {
+        $crate::text_for!($lang, $crate::format_text!($ru, $args), $crate::format_text!($en, $args),
+            $(ja: $crate::format_text!($ja, $args),)? $(pt: $crate::format_text!($pt, $args),)?
+            $(zh: $crate::format_text!($zh, $args),)? vi: $crate::format_text!($vi, $args))
     };
 }
 
@@ -289,10 +341,44 @@ mod tests {
         assert_eq!(Lang::parse(" pt-BR "), Lang::Pt);
         assert_eq!(Lang::parse("ZH-cn"), Lang::Zh);
         assert_eq!(Lang::parse("zh_Hans"), Lang::Zh);
-        assert_eq!(Lang::Zh.next(), Lang::En);
+        assert_eq!(Lang::Zh.next(), Lang::Vi);
+        assert_eq!(Lang::Vi.next(), Lang::En);
+        assert_eq!(Lang::parse(" vi-VN "), Lang::Vi);
+        assert_eq!(Lang::parse("VI_vn"), Lang::Vi);
         assert_eq!(Lang::parse("JA"), Lang::Ja);
         assert_eq!(Lang::parse("ru"), Lang::Ru);
         assert_eq!(Lang::parse("x"), Lang::En);
         assert_eq!(Lang::Pt.next(), Lang::Zh);
+    }
+
+    #[test]
+    fn vietnamese_defaults_and_existing_choices() {
+        use super::{Lang, saved_language};
+        assert_eq!(saved_language(None), Lang::Vi);
+        for l in Lang::ALL {
+            assert_eq!(Lang::parse(l.code()), l);
+            assert_eq!(saved_language(Some(l.code())), l);
+        }
+        let mut l = Lang::En;
+        for expected in Lang::ALL { assert_eq!(l, expected); l = l.next(); }
+        assert_eq!(l, Lang::En);
+    }
+
+    #[test]
+    fn vietnamese_and_legacy_macros() {
+        use super::Lang;
+        assert_eq!(text_for!(Lang::Vi, "да", "yes", vi: "có"), "có");
+        assert_eq!(text_for!(Lang::Vi, format!("{} шт", 3), format!("{} pcs", 3), vi: format!("{} mục", 3)), "3 mục");
+        assert_eq!(text_for!(Lang::Ja, "да", "yes", vi: "có"), "yes");
+        for (l, expected) in Lang::ALL.into_iter().zip(["yes", "да", "はい", "sim", "是", "có"]) {
+            assert_eq!(text_for!(l, "да", "yes", ja: "はい", pt: "sim", zh: "是", vi: "có"), expected);
+        }
+        let count = 3;
+        assert_eq!(format_for!(Lang::Vi, (count), "{} шт", "{} pcs", vi: "{} mục"), "3 mục");
+        assert_eq!(format_for!(Lang::Vi, (), "{count} шт", "{count} pcs", vi: "{count} mục"), "3 mục");
+        assert_eq!(t!("да", "yes", vi: "có"), "да");
+        assert_eq!(tf!("{} шт", "{} pcs", vi: "{} mục", 3), "3 шт");
+        assert_eq!(t!("да", "yes", ja: "はい", pt: "sim", zh: "是", vi: "có"), "да");
+        assert_eq!(tf!("{} шт", "{} pcs", ja: "{} 個", pt: "{} un.", zh: "{} 个", vi: "{} mục", 3), "3 шт");
     }
 }

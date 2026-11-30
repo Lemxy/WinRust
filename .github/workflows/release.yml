@@ -1,0 +1,64 @@
+name: Release WinRust-VN
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Release notes (optional)
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+    secrets:
+      WINRUST_SIGNING_KEY_HEX:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vn-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Require tested main revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA: ${{ needs.build.outputs.commit }}
+        run: |
+          test "$GITHUB_REPOSITORY" = 'iamtayky/WinRust-VN'
+          MAIN_SHA=$(gh api repos/iamtayky/WinRust-VN/git/ref/heads/main --jq .object.sha)
+          test "$MAIN_SHA" = "$TESTED_SHA"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: release
+      - name: Sign and verify manifest
+        env:
+          WINRUST_SIGNING_KEY_HEX: ${{ secrets.WINRUST_SIGNING_KEY_HEX }}
+        run: node scripts/sign-release.mjs release
+      - name: Publish verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ inputs.notes || '' }}
+        run: node scripts/publish-release.mjs

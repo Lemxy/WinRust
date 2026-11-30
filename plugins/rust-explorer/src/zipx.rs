@@ -509,7 +509,7 @@ struct Bits<R: Read> {
 }
 
 fn eof() -> io::Error {
-    io::Error::new(io::ErrorKind::UnexpectedEof, "compressed data ends too early")
+    io::Error::new(io::ErrorKind::UnexpectedEof, winrust_common::t!("compressed data ends too early", "compressed data ends too early", vi: "dữ liệu nén kết thúc quá sớm"))
 }
 
 fn bad(m: &str) -> io::Error {
@@ -599,7 +599,7 @@ impl Table {
             code = (code + count[b - 1]) << 1;
             next[b] = code;
             if count[b] > 0 && code + count[b] > 1 << b {
-                return Err(bad("oversubscribed Huffman code"));
+                return Err(bad(winrust_common::t!("oversubscribed Huffman code", "oversubscribed Huffman code", vi: "mã Huffman vượt giới hạn")));
             }
         }
         let mut t = vec![0u16; 1 << max];
@@ -616,9 +616,9 @@ impl Table {
         Ok(Table { max, t })
     }
     fn sym<R: Read>(&self, b: &mut Bits<R>) -> io::Result<usize> {
-        let e = *self.t.get(b.peek(self.max)? as usize).ok_or_else(|| bad("bad Huffman code"))?;
+        let e = *self.t.get(b.peek(self.max)? as usize).ok_or_else(|| bad(winrust_common::t!("bad Huffman code", "bad Huffman code", vi: "mã Huffman không hợp lệ")))?;
         if e == 0 {
-            return Err(bad("bad Huffman code"));
+            return Err(bad(winrust_common::t!("bad Huffman code", "bad Huffman code", vi: "mã Huffman không hợp lệ")));
         }
         b.take((e >> 9) as u32)?;
         Ok((e & 511) as usize)
@@ -658,7 +658,7 @@ pub fn inflate<R: Read, W: Write>(r: R, w: &mut W, progress: &mut dyn FnMut(u64)
                 b.take(b.n % 8)?;
                 let len = b.bits(16)? as usize;
                 if b.bits(16)? as usize != !len & 0xFFFF {
-                    return Err(bad("stored block length"));
+                    return Err(bad(winrust_common::t!("stored block length", "stored block length", vi: "độ dài khối không hợp lệ")));
                 }
                 b.bytes(len, &mut out)?;
             }
@@ -669,7 +669,7 @@ pub fn inflate<R: Read, W: Write>(r: R, w: &mut W, progress: &mut dyn FnMut(u64)
                 } else {
                     let (hlit, hdist, hclen) = (b.bits(5)? as usize + 257, b.bits(5)? as usize + 1, b.bits(4)? as usize + 4);
                     if hlit > 286 || hdist > 30 {
-                        return Err(bad("too many codes"));
+                        return Err(bad(winrust_common::t!("too many codes", "too many codes", vi: "quá nhiều mã")));
                     }
                     let mut cl = [0u8; 19];
                     for &o in &CL_ORDER[..hclen] {
@@ -682,12 +682,12 @@ pub fn inflate<R: Read, W: Write>(r: R, w: &mut W, progress: &mut dyn FnMut(u64)
                         let s = ct.sym(&mut b)?;
                         let (v, rep) = match s {
                             0..=15 => (s as u8, 1),
-                            16 => (*lens[..i].last().ok_or_else(|| bad("repeat with nothing before"))?, 3 + b.bits(2)? as usize),
+                            16 => (*lens[..i].last().ok_or_else(|| bad(winrust_common::t!("repeat with nothing before", "repeat with nothing before", vi: "lặp khi chưa có dữ liệu trước")))?, 3 + b.bits(2)? as usize),
                             17 => (0, 3 + b.bits(3)? as usize),
                             _ => (0, 11 + b.bits(7)? as usize),
                         };
                         if i + rep > lens.len() {
-                            return Err(bad("code lengths overrun"));
+                            return Err(bad(winrust_common::t!("code lengths overrun", "code lengths overrun", vi: "độ dài mã vượt giới hạn")));
                         }
                         lens[i..i + rep].fill(v);
                         i += rep;
@@ -704,16 +704,16 @@ pub fn inflate<R: Read, W: Write>(r: R, w: &mut W, progress: &mut dyn FnMut(u64)
                     } else {
                         let c = s - 257;
                         if c >= 29 {
-                            return Err(bad("bad length code"));
+                            return Err(bad(winrust_common::t!("bad length code", "bad length code", vi: "mã độ dài không hợp lệ")));
                         }
                         let len = LBASE[c] as usize + b.bits(LEXT[c] as u32)? as usize;
                         let d = dt.sym(&mut b)?;
                         if d >= 30 {
-                            return Err(bad("bad distance code"));
+                            return Err(bad(winrust_common::t!("bad distance code", "bad distance code", vi: "mã khoảng cách không hợp lệ")));
                         }
                         let dist = DBASE[d] as usize + b.bits(DEXT[d] as u32)? as usize;
                         if dist > out.len() {
-                            return Err(bad("distance reaches before the start"));
+                            return Err(bad(winrust_common::t!("distance reaches before the start", "distance reaches before the start", vi: "khoảng cách vượt trước đầu dữ liệu")));
                         }
                         let from = out.len() - dist;
                         if dist >= len {
@@ -729,7 +729,7 @@ pub fn inflate<R: Read, W: Write>(r: R, w: &mut W, progress: &mut dyn FnMut(u64)
                     }
                 }
             }
-            _ => return Err(bad("bad block type")),
+            _ => return Err(bad(winrust_common::t!("bad block type", "bad block type", vi: "loại khối không hợp lệ"))),
         }
         if last {
             break;
