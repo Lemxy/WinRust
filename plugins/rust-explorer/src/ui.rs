@@ -11,7 +11,7 @@ use windows_sys::Win32::{
         LibraryLoader::{GetProcAddress, LoadLibraryW},
         SystemInformation::GetTickCount64,
     },
-    UI::Input::KeyboardAndMouse::{GetFocus, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent},
+    UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent},
 };
 
 // The colours come from the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
@@ -96,8 +96,10 @@ thread_local! {
     static BRUSH: Cell<isize> = const { Cell::new(0) }; // address box background
     static LIST_FONT: Cell<isize> = const { Cell::new(0) }; // owned SysListView32 HFONT (deleted on restyle)
     static SMOOTH: RefCell<SmoothScroll> = RefCell::new(SmoothScroll::default()); // list pixel-by-pixel spring scroller
-    static SCROLL_SUB: Cell<f32> = const { Cell::new(0.0) }; // sub-row px offset in Details view [0, row_h)
-    static LAST_DRAWN_ROW: Cell<isize> = const { Cell::new(-1) }; // last Details item drawn in ITEMPREPAINT
+    static SCROLL_Y: Cell<f32> = const { Cell::new(0.0) }; // independent exact-pixel viewport offset for smooth Details view
+    static ANCHOR_ROW: Cell<isize> = const { Cell::new(-1) }; // Shift-click anchor row in smooth Details mode
+    static DRAG_ORIGIN: Cell<Option<(i32, i32)>> = const { Cell::new(None) }; // pending drag origin before threshold
+    static PRESS_ROW: Cell<Option<usize>> = const { Cell::new(None) }; // already-selected row pressed without modifiers
     static FOLDER_ANIM_T0: Cell<u64> = const { Cell::new(0) }; // folder-open transition start tick
     static CLOSING_TAB: Cell<Option<(usize, u64)>> = const { Cell::new(None) }; // tab index collapsing smoothly
 }
@@ -258,14 +260,124 @@ pub fn start_tab_close(tab_hwnd: HWND, idx: usize) {
 
 pub fn cancel_smooth_scroll(list: HWND) {
     SMOOTH.with_borrow_mut(|s| s.reset());
-    let had_sub = SCROLL_SUB.replace(0.0) != 0.0;
     if !list.is_null() {
-        unsafe {
-            KillTimer(list, 11);
-            if had_sub {
-                InvalidateRect(list, ptr::null(), 0);
-            }
-        }
+        unsafe { KillTimer(list, 11); }
+    }
+}
+
+pub fn reset_smooth_scroll(list: HWND) {
+    SCROLL_Y.set(0.0);
+    ANCHOR_ROW.set(-1);
+    DRAG_ORIGIN.set(None);
+    PRESS_ROW.set(None);
+    cancel_smooth_scroll(list);
+    if !list.is_null() {
+        unsafe { sync_smooth_scroll(list); }
+    }
+}
+
+/// True when `Details` view uses our independent pixel-exact double-buffered viewport instead of Win32 row-snapped scrolling.
+pub fn smooth_details_on() -> bool {
+    cfg::get().smooth_scroll
+        && ST.with(|c| c.try_borrow().map_or(false, |s| s.view == ViewMode::Details))
+}
+
+unsafe fn smooth_details_bounds(list: HWND) -> (i32, i32, i32, i32, f32) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    let hdr_bot = header_height(list);
+    let view_h = (cr.bottom - hdr_bot).max(1);
+    let rh = sc(row_h()).max(1);
+    let count = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0).max(0) as i32;
+    let total_h = count.saturating_mul(rh);
+    let max_pos = (total_h - view_h).max(0) as f32;
+    (hdr_bot, view_h, rh, count, max_pos)
+}
+
+unsafe fn update_vert_sb_pos(list: HWND, pos: i32) {
+    let mut si: SCROLLINFO = std::mem::zeroed();
+    si.cbSize = size_of::<SCROLLINFO>() as u32;
+    si.fMask = SIF_POS;
+    si.nPos = pos;
+    SetScrollInfo(list, SB_VERT as i32, &si, 1);
+}
+
+/// Clamps `SCROLL_Y` to current content bounds and synchronizes the Win32 vertical scrollbar (`SB_VERT`) in pixels.
+pub unsafe fn sync_smooth_scroll(list: HWND) {
+    if list.is_null() || !smooth_details_on() {
+        return;
+    }
+    let (_, view_h, rh, count, max_pos) = smooth_details_bounds(list);
+    let total_h = count.saturating_mul(rh);
+    let y = SCROLL_Y.get().clamp(0.0, max_pos);
+    SCROLL_Y.set(y);
+    let mut si: SCROLLINFO = std::mem::zeroed();
+    si.cbSize = size_of::<SCROLLINFO>() as u32;
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    if total_h > view_h {
+        si.nMin = 0;
+        si.nMax = total_h - 1;
+        si.nPage = view_h as u32;
+        si.nPos = y.round() as i32;
+    }
+    SetScrollInfo(list, SB_VERT as i32, &si, 1);
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    InvalidateRect(list, &rc(0, header_height(list), cr.right, cr.bottom), 0);
+}
+
+unsafe fn smooth_row_at(list: HWND, client_y: i32) -> isize {
+    let (hdr_bot, _, rh, count, _) = smooth_details_bounds(list);
+    if client_y < hdr_bot {
+        return -1;
+    }
+    let idx = ((client_y - hdr_bot + SCROLL_Y.get().round() as i32) / rh) as isize;
+    if idx >= 0 && idx < count as isize { idx } else { -1 }
+}
+
+/// Hit-tests a list client coordinate, respecting `SCROLL_Y` when smooth `Details` mode is active.
+pub unsafe fn hit_row(list: HWND, pt: POINT) -> isize {
+    if smooth_details_on() {
+        return smooth_row_at(list, pt.y);
+    }
+    let mut ht: LVHITTESTINFO = std::mem::zeroed();
+    ht.pt = pt;
+    SendMessageW(list, LVM_HITTEST, 0, &mut ht as *mut _ as isize)
+}
+
+/// Client-space edit placement in smooth `Details` mode (used to align `LVM_GETEDITCONTROL` with `SCROLL_Y`).
+pub unsafe fn position_smooth_edit(list: HWND, edit: HWND, idx: usize) {
+    if !smooth_details_on() || edit.is_null() {
+        return;
+    }
+    ensure_row_visible_smooth(list, idx as isize);
+    let (hdr_bot, _, rh, _, _) = smooth_details_bounds(list);
+    let y = hdr_bot + idx as i32 * rh - SCROLL_Y.get().round() as i32;
+    let col0_w = (SendMessageW(list, LVM_GETCOLUMNWIDTH, 0, 0) as i32).max(sc(180));
+    let left = -(GetScrollPos(list, SB_HORZ as i32)) + sc(42);
+    let width = (col0_w - sc(48)).max(sc(100));
+    MoveWindow(edit, left, y + sc(4), width, (rh - sc(8)).max(sc(18)), 1);
+    invalidate_body(list);
+}
+
+pub unsafe fn ensure_row_visible_smooth(list: HWND, idx: isize) {
+    if idx < 0 || !smooth_details_on() {
+        return;
+    }
+    let (_, view_h, rh, _, max_pos) = smooth_details_bounds(list);
+    let top_px = idx as i32 * rh;
+    let bot_px = top_px + rh;
+    let cur = SCROLL_Y.get();
+    let mut next = cur;
+    if (top_px as f32) < cur {
+        next = top_px as f32;
+    } else if (bot_px as f32) > cur + view_h as f32 {
+        next = (bot_px - view_h).max(0) as f32;
+    }
+    let next = next.clamp(0.0, max_pos);
+    if (next - cur).abs() > 0.1 {
+        SCROLL_Y.set(next);
+        update_vert_sb_pos(list, next.round() as i32);
     }
 }
 
@@ -568,6 +680,39 @@ unsafe fn draw_details_row(
     SelectObject(dc, of);
 }
 
+fn folder_anim_e(cfg_now: &cfg::Config) -> f32 {
+    if !cfg_now.anim_folder {
+        return 1.0;
+    }
+    let t0 = FOLDER_ANIM_T0.get();
+    if t0 == 0 {
+        return 1.0;
+    }
+    let t = (now().saturating_sub(t0) as f32 / 140.0).clamp(0.0, 1.0);
+    if t >= 1.0 {
+        FOLDER_ANIM_T0.set(0);
+    }
+    1.0 - (1.0 - t).powi(3)
+}
+
+unsafe fn draw_empty_state(dc: HDC, w: i32, h: i32) {
+    let (f_big, f_txt) = (font(40, 400, winrust_common::style::icon_face()) as HFONT, font(14, 400, active_face()) as HFONT);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let mid = h / 3;
+    let of = SelectObject(dc, f_big);
+    text(dc, "\u{E8B7}", rc(0, mid - sc(40), w, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
+    SelectObject(dc, f_txt);
+    let msg = if SEARCHING.with_borrow(|s| s.is_some()) {
+        t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontraron resultados")
+    } else {
+        t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空", es: "Esta carpeta está vacía")
+    };
+    text(dc, msg, rc(0, mid + sc(14), w, mid + sc(40)), pal().dim, DT_CENTER);
+    SelectObject(dc, of);
+    DeleteObject(f_big);
+    DeleteObject(f_txt);
+}
+
 /// The details rows (and Tiles view), painted by hand (`NM_CUSTOMDRAW` of the list). Icon grid views use native rendering.
 pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let cd = &*(lp as *const NMLVCUSTOMDRAW);
@@ -580,69 +725,12 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
     let cfg_now = cfg::get();
-    let anim_e = if cfg_now.anim_folder {
-        let t0 = FOLDER_ANIM_T0.get();
-        if t0 == 0 {
-            1.0
-        } else {
-            let t = (now().saturating_sub(t0) as f32 / 140.0).clamp(0.0, 1.0);
-            if t >= 1.0 { FOLDER_ANIM_T0.set(0); }
-            1.0 - (1.0 - t).powi(3)
-        }
-    } else {
-        1.0
-    };
+    let anim_e = folder_anim_e(&cfg_now);
     match cd.nmcd.dwDrawStage {
-        CDDS_PREPAINT => {
-            if view == ViewMode::Details {
-                LAST_DRAWN_ROW.set(-1);
-            }
-            (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize
-        }
+        CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize,
         CDDS_POSTPAINT => {
-            let count = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
-            if count == 0 {
-                let (f_big, f_txt) = (font(40, 400, winrust_common::style::icon_face()) as HFONT, font(14, 400, active_face()) as HFONT);
-                SetBkMode(dc, TRANSPARENT as i32);
-                let mid = cr.bottom / 3;
-                let of = SelectObject(dc, f_big);
-                text(dc, "\u{E8B7}", rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
-                SelectObject(dc, f_txt);
-                let msg = if SEARCHING.with_borrow(|s| s.is_some()) {
-                    t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontraron resultados")
-                } else {
-                    t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空", es: "Esta carpeta está vacía")
-                };
-                text(dc, msg, rc(0, mid + sc(14), cr.right, mid + sc(40)), pal().dim, DT_CENTER);
-                SelectObject(dc, of);
-                DeleteObject(f_big);
-                DeleteObject(f_txt);
-            } else if view == ViewMode::Details {
-                let sub = SCROLL_SUB.get().round() as i32;
-                if sub != 0 {
-                    let hdr_bot = header_height(list);
-                    let rh = sc(row_h()).max(1);
-                    let top_idx = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
-                    let r_left = -(GetScrollPos(list, SB_HORZ as i32));
-                    let saved = SaveDC(dc);
-                    IntersectClipRect(dc, 0, hdr_bot, cr.right, cr.bottom);
-                    let last = LAST_DRAWN_ROW.get();
-                    let mut idx = if last >= 0 { (last + 1) as usize } else { top_idx };
-                    let mut y = hdr_bot + ((idx as i32 - top_idx as i32) * rh) - sub;
-                    while y < cr.bottom {
-                        if idx < count {
-                            draw_details_row(dc, list, cr, idx, r_left, y, y + rh, anim_e, &cfg_now);
-                        } else {
-                            let b = CreateSolidBrush(listbg());
-                            FillRect(dc, &rc(0, y, cr.right, cr.bottom), b);
-                            DeleteObject(b);
-                            break;
-                        }
-                        idx += 1;
-                        y += rh;
-                    }
-                    RestoreDC(dc, saved);
-                }
+            if SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) <= 0 {
+                draw_empty_state(dc, cr.right, cr.bottom);
             }
             CDRF_DODEFAULT as isize
         }
@@ -675,14 +763,14 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 };
                 let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
                 SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
-                let cell = rc(r.left, r.top, r.right.max(r.left + sc(258)), r.bottom.max(r.top + sc(68)));
+                let cell = rc(r.left, r.top, r.right.max(r.left + sc(258)), r.bottom.max(r.top + sc(74)));
                 let b = CreateSolidBrush(listbg());
                 FillRect(dc, &cell, b);
                 DeleteObject(b);
                 let sel = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32 & (LVIS_SELECTED | LVIS_DROPHILITED) != 0;
                 let hot = ROWHOT.get() == i as isize;
                 let focus = GetFocus() == list;
-                let card_r = rc(cell.left + sc(4), cell.top + sc(4), cell.left + sc(254), cell.top + sc(64));
+                let card_r = rc(cell.left + sc(4), cell.top + sc(4), cell.left + sc(254), cell.top + sc(66));
                 let bg = match (sel, focus) {
                     (true, true) => mix(listbg(), pal().accent, if hot { 0.28 } else { 0.20 }),
                     (true, false) => mix(listbg(), pal().text, 0.11),
@@ -726,22 +814,64 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             }
 
             // Details view
-            LAST_DRAWN_ROW.set(LAST_DRAWN_ROW.get().max(i as isize));
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
-            let sub = SCROLL_SUB.get().round() as i32;
-            if sub != 0 {
-                let hdr_bot = header_height(list);
-                let saved = SaveDC(dc);
-                IntersectClipRect(dc, 0, hdr_bot, cr.right, cr.bottom);
-                draw_details_row(dc, list, cr, i, r.left, r.top - sub, r.bottom - sub, anim_e, &cfg_now);
-                RestoreDC(dc, saved);
-            } else {
-                draw_details_row(dc, list, cr, i, r.left, r.top, r.bottom, anim_e, &cfg_now);
-            }
+            draw_details_row(dc, list, cr, i, r.left, r.top, r.bottom, anim_e, &cfg_now);
             CDRF_SKIPDEFAULT as isize
         }
         _ => CDRF_DODEFAULT as isize,
+    }
+}
+
+/// Flicker-free offscreen-backbuffered painter for independent pixel smooth `Details` scrolling (`SCROLL_Y`).
+unsafe fn paint_smooth_details(list: HWND) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let wdc = BeginPaint(list, &mut ps);
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    let (hdr_bot, view_h, rh, count, max_pos) = smooth_details_bounds(list);
+    let sy = SCROLL_Y.get().clamp(0.0, max_pos);
+    SCROLL_Y.set(sy);
+    let sy_i = sy.round() as i32;
+
+    let w = cr.right.max(1);
+    let h = view_h.max(1);
+    let dc = CreateCompatibleDC(wdc);
+    let bmp = CreateCompatibleBitmap(wdc, w, h);
+    let old_bmp = SelectObject(dc, bmp);
+
+    let bg = CreateSolidBrush(listbg());
+    FillRect(dc, &rc(0, 0, w, h), bg);
+    DeleteObject(bg);
+
+    let cfg_now = cfg::get();
+    let anim_e = folder_anim_e(&cfg_now);
+    if count <= 0 {
+        draw_empty_state(dc, w, h);
+    } else {
+        let h_left = -(GetScrollPos(list, SB_HORZ as i32));
+        let off_cr = rc(0, 0, cr.right, h);
+        let first = (sy_i / rh).max(0) as usize;
+        let last = (((sy_i + h - 1) / rh).max(0) as usize).min(count.saturating_sub(1) as usize);
+        for i in first..=last {
+            let r_top = (i as i32) * rh - sy_i;
+            draw_details_row(dc, list, off_cr, i, h_left, r_top, r_top + rh, anim_e, &cfg_now);
+        }
+    }
+
+    BitBlt(wdc, 0, hdr_bot, cr.right, view_h, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    EndPaint(list, &ps);
+
+    let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+    if !hdr.is_null() && ps.rcPaint.top < hdr_bot {
+        UpdateWindow(hdr);
+    }
+    let edit = SendMessageW(list, LVM_GETEDITCONTROL, 0, 0) as HWND;
+    if !edit.is_null() {
+        UpdateWindow(edit);
     }
 }
 
@@ -764,13 +894,23 @@ pub fn row_hot() -> isize { ROWHOT.get() }
 /// Repaints one row (hover moved on or off it).
 unsafe fn redraw_row(list: HWND, i: isize) {
     if i < 0 { return; }
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    if smooth_details_on() {
+        let (hdr_bot, _, rh, count, _) = smooth_details_bounds(list);
+        if i < count as isize {
+            let y0 = hdr_bot + (i as i32) * rh - SCROLL_Y.get().round() as i32;
+            let y1 = (y0 + rh).min(cr.bottom);
+            let y0 = y0.max(hdr_bot);
+            if y1 > y0 {
+                InvalidateRect(list, &rc(0, y0, cr.right, y1), 0);
+            }
+        }
+        return;
+    }
     let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
     if SendMessageW(list, LVM_GETITEMRECT, i as usize, &mut r as *mut _ as isize) != 0 {
-        let mut cr: RECT = std::mem::zeroed();
-        GetClientRect(list, &mut cr);
-        let view = ST.with(|c| c.try_borrow().map_or(ViewMode::Details, |s| s.view));
-        let sub = if view == ViewMode::Details { SCROLL_SUB.get().round() as i32 } else { 0 };
-        InvalidateRect(list, &rc(0, r.top - sub, cr.right, r.bottom - sub), 0);
+        InvalidateRect(list, &rc(0, r.top, cr.right, r.bottom), 0);
     }
 }
 
@@ -785,19 +925,236 @@ unsafe fn scroll_bounds(h: HWND, bar: i32) -> (f32, f32) {
     ((si.nPos as f32).clamp(0.0, max_pos), max_pos)
 }
 
-unsafe fn details_bounds(h: HWND) -> (f32, f32, isize) {
-    let rh = sc(row_h()).max(1) as f32;
-    let count = SendMessageW(h, LVM_GETITEMCOUNT, 0, 0).max(0) as i32;
-    let per_page = SendMessageW(h, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as i32;
-    let max_top = (count - per_page).max(0);
-    let max_pos = max_top as f32 * rh;
-    let cur_top = SendMessageW(h, LVM_GETTOPINDEX, 0, 0).clamp(0, max_top as isize);
-    let cur_pos = (cur_top as f32 * rh + SCROLL_SUB.get()).clamp(0.0, max_pos);
-    (cur_pos, max_pos, max_top as isize)
+unsafe fn set_row_state(list: HWND, idx: usize, mask: u32, state: u32) {
+    let mut it: LVITEMW = std::mem::zeroed();
+    it.stateMask = mask;
+    it.state = state;
+    SendMessageW(list, LVM_SETITEMSTATE, idx, &it as *const _ as isize);
 }
 
-/// List subclass: row hover tracking, column header custom drawing, header right-click, Ctrl+Scroll zoom, 120fps spring smooth scroll, and folder animation.
+unsafe fn is_row_selected(list: HWND, idx: usize) -> bool {
+    SendMessageW(list, LVM_GETITEMSTATE, idx, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0
+}
+
+unsafe fn invalidate_body(list: HWND) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    InvalidateRect(list, &rc(0, header_height(list), cr.right, cr.bottom), 0);
+}
+
+unsafe fn apply_smooth_select(list: HWND, i: usize, ctrl: bool, shift: bool, count: usize) {
+    let mask = LVIS_SELECTED | LVIS_FOCUSED;
+    if shift {
+        let anchor = ANCHOR_ROW.get().clamp(0, count.saturating_sub(1) as isize) as usize;
+        set_row_state(list, usize::MAX, mask, 0);
+        let (lo, hi) = if anchor <= i { (anchor, i) } else { (i, anchor) };
+        for r in lo..=hi {
+            set_row_state(list, r, LVIS_SELECTED, LVIS_SELECTED);
+        }
+        set_row_state(list, i, LVIS_FOCUSED, LVIS_FOCUSED);
+    } else if ctrl {
+        let was_sel = is_row_selected(list, i);
+        set_row_state(list, i, mask, if was_sel { LVIS_FOCUSED } else { mask });
+        ANCHOR_ROW.set(i as isize);
+    } else {
+        set_row_state(list, usize::MAX, mask, 0);
+        set_row_state(list, i, mask, mask);
+        ANCHOR_ROW.set(i as isize);
+    }
+}
+
+/// List subclass: row hover, custom header, Ctrl+Scroll zoom, 120fps spring smooth scroll, and independent pixel viewport for smooth Details.
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    let smooth_det = smooth_details_on();
+
+    if smooth_det {
+        match m {
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                paint_smooth_details(h);
+                return 0;
+            }
+            WM_SIZE => {
+                let r = DefSubclassProc(h, m, wp, lp);
+                sync_smooth_scroll(h);
+                return r;
+            }
+            WM_VSCROLL => {
+                let code = (wp & 0xFFFF) as u32;
+                let (hdr_bot, view_h, rh, _, max_pos) = smooth_details_bounds(h);
+                let cur = SCROLL_Y.get();
+                match code {
+                    5 /* SB_THUMBTRACK */ | 4 /* SB_THUMBPOSITION */ => {
+                        let mut si: SCROLLINFO = std::mem::zeroed();
+                        si.cbSize = size_of::<SCROLLINFO>() as u32;
+                        si.fMask = SIF_ALL;
+                        let pos = if GetScrollInfo(h, SB_VERT as i32, &mut si) != 0 { si.nTrackPos as f32 } else { cur };
+                        cancel_smooth_scroll(h);
+                        let next = pos.clamp(0.0, max_pos);
+                        SCROLL_Y.set(next);
+                        update_vert_sb_pos(h, next.round() as i32);
+                        invalidate_body(h);
+                    }
+                    0 /* SB_LINEUP */ | 1 /* SB_LINEDOWN */ | 2 /* SB_PAGEUP */ | 3 /* SB_PAGEDOWN */ => {
+                        let dir: i8 = if code == 0 || code == 2 { -1 } else { 1 };
+                        let step = if code == 0 || code == 1 { rh as f32 * 2.0 } else { (view_h - rh).max(rh) as f32 };
+                        if max_pos > 0.0 {
+                            SMOOTH.with_borrow_mut(|s| s.impulse(cur, max_pos, step, dir, None, std::time::Instant::now()));
+                            SetTimer(h, 11, 8, None);
+                        }
+                    }
+                    6 /* SB_TOP */ | 7 /* SB_BOTTOM */ => {
+                        cancel_smooth_scroll(h);
+                        let next = if code == 6 { 0.0 } else { max_pos };
+                        SCROLL_Y.set(next);
+                        update_vert_sb_pos(h, next.round() as i32);
+                        invalidate_body(h);
+                    }
+                    _ => {}
+                }
+                let _ = hdr_bot;
+                return 0;
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+                let (hdr_bot, _, _, count, _) = smooth_details_bounds(h);
+                if y < hdr_bot {
+                    return DefSubclassProc(h, m, wp, lp);
+                }
+                cancel_smooth_scroll(h);
+                SetFocus(h);
+                let i = smooth_row_at(h, y);
+                let ctrl = (wp & 0x0008) != 0;
+                let shift = (wp & 0x0004) != 0;
+                PRESS_ROW.set(None);
+                DRAG_ORIGIN.set(None);
+                if i >= 0 {
+                    let iu = i as usize;
+                    if !ctrl && !shift && is_row_selected(h, iu) {
+                        PRESS_ROW.set(Some(iu));
+                        DRAG_ORIGIN.set(Some((x, y)));
+                    } else {
+                        apply_smooth_select(h, iu, ctrl, shift, count.max(0) as usize);
+                        if !ctrl && !shift {
+                            DRAG_ORIGIN.set(Some((x, y)));
+                        }
+                    }
+                } else if !ctrl && !shift {
+                    set_row_state(h, usize::MAX, LVIS_SELECTED | LVIS_FOCUSED, 0);
+                }
+                invalidate_body(h);
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                DRAG_ORIGIN.set(None);
+                let pr = PRESS_ROW.take();
+                let (hdr_bot, _, _, count, _) = smooth_details_bounds(h);
+                if y < hdr_bot {
+                    return DefSubclassProc(h, m, wp, lp);
+                }
+                let i = smooth_row_at(h, y);
+                let ctrl = (wp & 0x0008) != 0;
+                let shift = (wp & 0x0004) != 0;
+                if let Some(row) = pr && i == row as isize && !ctrl && !shift {
+                    apply_smooth_select(h, row, false, false, count.max(0) as usize);
+                    invalidate_body(h);
+                }
+                if single_click() && !ctrl && !shift {
+                    PostMessageW(GetParent(h), WM_UI, 27, i);
+                }
+                return 0;
+            }
+            WM_LBUTTONDBLCLK => {
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                DRAG_ORIGIN.set(None);
+                PRESS_ROW.set(None);
+                let hdr_bot = header_height(h);
+                if y < hdr_bot {
+                    return DefSubclassProc(h, m, wp, lp);
+                }
+                if !single_click() {
+                    let i = smooth_row_at(h, y);
+                    PostMessageW(GetParent(h), WM_UI, 27, i);
+                }
+                return 0;
+            }
+            WM_RBUTTONDOWN => {
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                let (hdr_bot, _, _, count, _) = smooth_details_bounds(h);
+                if y < hdr_bot {
+                    return DefSubclassProc(h, m, wp, lp);
+                }
+                cancel_smooth_scroll(h);
+                SetFocus(h);
+                let i = smooth_row_at(h, y);
+                if i >= 0 {
+                    let iu = i as usize;
+                    if !is_row_selected(h, iu) {
+                        apply_smooth_select(h, iu, false, false, count.max(0) as usize);
+                    }
+                } else {
+                    set_row_state(h, usize::MAX, LVIS_SELECTED | LVIS_FOCUSED, 0);
+                }
+                invalidate_body(h);
+                return 0;
+            }
+            WM_RBUTTONUP => {
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                if y < header_height(h) {
+                    return DefSubclassProc(h, m, wp, lp);
+                }
+                PostMessageW(GetParent(h), WM_UI, 28, 0);
+                return 0;
+            }
+            WM_MBUTTONDOWN => {
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                if y >= header_height(h) {
+                    let i = smooth_row_at(h, y);
+                    if i >= 0 {
+                        PostMessageW(GetParent(h), WM_UI, 29, i);
+                    }
+                    return 0;
+                }
+            }
+            WM_KEYDOWN => {
+                cancel_smooth_scroll(h);
+                let vk = wp as u32;
+                if matches!(vk, 0x21 | 0x22 | 0x23 | 0x24 | 0x26 | 0x28) {
+                    let (_, view_h, rh, count, _) = smooth_details_bounds(h);
+                    if count > 0 {
+                        let cur = SendMessageW(h, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
+                        let page = (view_h / rh).max(1) as isize;
+                        let max_i = count as isize - 1;
+                        let next = match vk {
+                            0x26 => if cur < 0 { 0 } else { (cur - 1).max(0) },
+                            0x28 => if cur < 0 { 0 } else { (cur + 1).min(max_i) },
+                            0x21 => if cur < 0 { 0 } else { (cur - page).max(0) },
+                            0x22 => if cur < 0 { 0 } else { (cur + page).min(max_i) },
+                            0x24 => 0,
+                            _ => max_i,
+                        };
+                        let shift = GetKeyState(0x10) < 0;
+                        apply_smooth_select(h, next as usize, false, shift, count as usize);
+                        ensure_row_visible_smooth(h, next);
+                        invalidate_body(h);
+                    }
+                    return 0;
+                }
+            }
+            WM_CHAR | WM_KEYUP => {
+                let r = DefSubclassProc(h, m, wp, lp);
+                let foc = SendMessageW(h, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
+                if foc >= 0 {
+                    ensure_row_visible_smooth(h, foc);
+                    invalidate_body(h);
+                }
+                return r;
+            }
+            _ => {}
+        }
+    }
+
     if m == WM_MOUSEWHEEL {
         let keys = (wp & 0xFFFF) as u16;
         let delta = ((wp >> 16) as i16) as i32;
@@ -812,11 +1169,10 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             let now_inst = std::time::Instant::now();
             let dir: i8 = if delta > 0 { -1 } else { 1 };
             let ticks = (delta.abs() as f32 / 120.0).max(0.25);
-            if view == ViewMode::Details {
-                let rh = sc(row_h()).max(1) as f32;
-                let (cur_pos, max_pos, _) = details_bounds(h);
+            if smooth_det {
+                let (_, _, rh, _, max_pos) = smooth_details_bounds(h);
                 if max_pos > 0.0 {
-                    SMOOTH.with_borrow_mut(|s| s.impulse(cur_pos, max_pos, rh * 3.0 * ticks, dir, Some(rh), now_inst));
+                    SMOOTH.with_borrow_mut(|s| s.impulse(SCROLL_Y.get(), max_pos, rh as f32 * 3.0 * ticks, dir, None, now_inst));
                     SetTimer(h, 11, 8, None);
                 }
             } else if view == ViewMode::List {
@@ -837,21 +1193,18 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
     } else if m == WM_TIMER && wp == 11 {
         let view = ST.with(|c| c.try_borrow().map_or(ViewMode::Details, |s| s.view));
         let now_inst = std::time::Instant::now();
-        if view == ViewMode::Details {
-            let rh = sc(row_h()).max(1) as f32;
-            let (_, max_pos, max_top) = details_bounds(h);
+        if smooth_det {
+            let (hdr_bot, _, _, _, max_pos) = smooth_details_bounds(h);
             let (new_pos, active) = SMOOTH.with_borrow_mut(|s| {
                 let p = s.step(now_inst, max_pos);
                 (p, s.active)
             });
-            let want_top = (new_pos / rh).floor().clamp(0.0, max_top as f32) as isize;
-            let cur_top = SendMessageW(h, LVM_GETTOPINDEX, 0, 0);
-            if want_top != cur_top {
-                SendMessageW(h, LVM_SCROLL, 0, (want_top - cur_top) * rh as isize);
-            }
-            let sub = if active { (new_pos - want_top as f32 * rh).clamp(0.0, rh - 0.01) } else { 0.0 };
-            SCROLL_SUB.set(sub);
-            InvalidateRect(h, ptr::null(), 0);
+            SCROLL_Y.set(new_pos);
+            update_vert_sb_pos(h, new_pos.round() as i32);
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            InvalidateRect(h, &rc(0, hdr_bot, cr.right, cr.bottom), 0);
+            UpdateWindow(h);
             if !active {
                 KillTimer(h, 11);
             }
@@ -893,11 +1246,16 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             return 0;
         }
     } else if m == WM_MOUSEMOVE {
-        let mut ht: LVHITTESTINFO = std::mem::zeroed();
-        let view = ST.with(|c| c.try_borrow().map_or(ViewMode::Details, |s| s.view));
-        let sub_y = if view == ViewMode::Details { SCROLL_SUB.get().round() as i32 } else { 0 };
-        ht.pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 + sub_y };
-        let i = SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+        let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+        if smooth_det && let Some((ox, oy)) = DRAG_ORIGIN.get() {
+            let (dx, dy) = (GetSystemMetrics(SM_CXDRAG).max(4), GetSystemMetrics(SM_CYDRAG).max(4));
+            if (x - ox).abs() > dx || (y - oy).abs() > dy {
+                DRAG_ORIGIN.set(None);
+                PRESS_ROW.set(None);
+                PostMessageW(GetParent(h), WM_UI, 30, 0);
+            }
+        }
+        let i = hit_row(h, POINT { x, y });
         let old = ROWHOT.replace(i);
         if old != i {
             redraw_row(h, old);
@@ -1497,7 +1855,7 @@ pub const NAV_W: i32 = 232;
 const NAV_ROW: i32 = 34;
 const NAV_HEAD: i32 = 32;
 
-struct NavItem { title: String, path: PathBuf, glyph: &'static str, cap: Option<(u64, u64)> }
+struct NavItem { title: String, path: PathBuf, glyph: &'static str, cap: Option<(u64, u64)>, icon_idx: i32 }
 
 const NAV_DRIVE: i32 = 52;
 
@@ -1511,6 +1869,38 @@ thread_local! {
     static NAVHOT: Cell<i32> = const { Cell::new(-1) };
     static NAV_SCROLL: Cell<i32> = const { Cell::new(0) };
     static NAV_SMOOTH: RefCell<SmoothScroll> = RefCell::new(SmoothScroll::default());
+    static SYS_SMALL_IL: Cell<isize> = const { Cell::new(0) };
+}
+
+unsafe fn sys_small_il() -> isize {
+    let cur = SYS_SMALL_IL.get();
+    if cur != 0 {
+        return cur;
+    }
+    let mut fi: SHFILEINFOW = std::mem::zeroed();
+    let h = SHGetFileInfoW(w("C:\\").as_ptr(), 0x10, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES) as isize;
+    if h != 0 {
+        SYS_SMALL_IL.set(h);
+    }
+    h
+}
+
+/// Updates the resolved shell icon index for a pinned folder in the sidebar and repaints if changed.
+pub fn set_nav_icon(path: &Path, icon_idx: i32) {
+    let key = norm_pin_key(path);
+    let changed = NAV.with_borrow_mut(|v| {
+        let mut hit = false;
+        for it in v.iter_mut() {
+            if !it.path.as_os_str().is_empty() && norm_pin_key(&it.path) == key && it.icon_idx != icon_idx {
+                it.icon_idx = icon_idx;
+                hit = true;
+            }
+        }
+        hit
+    });
+    if changed {
+        nav_dirty();
+    }
 }
 
 /// Folders the user pinned to Quick access: `%APPDATA%\WinRust\rust-explorer-pins.txt`, one path per line.
@@ -1620,10 +2010,10 @@ pub fn nav_hot(i: i32) {
 pub fn nav_init(h: HWND) {
     NAVWND.set(h as isize);
     let home = PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default());
-    let head = |lbl: &str| NavItem { title: lbl.into(), path: PathBuf::new(), glyph: "", cap: None };
+    let head = |lbl: &str| NavItem { title: lbl.into(), path: PathBuf::new(), glyph: "", cap: None, icon_idx: -1 };
     let mut v = vec![
         head(t!("Быстрый доступ", "Quick access", ja: "クイック アクセス", pt: "Acesso rápido", zh: "快速访问", es: "Acceso rápido")),
-        NavItem { title: t!("Главная", "Home", ja: "ホーム", pt: "Início", zh: "主页", es: "Inicio").into(), path: home.clone(), glyph: "\u{E80F}", cap: None },
+        NavItem { title: t!("Главная", "Home", ja: "ホーム", pt: "Início", zh: "主页", es: "Inicio").into(), path: home.clone(), glyph: "\u{E80F}", cap: None, icon_idx: -1 },
     ];
     use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos};
     let known = [
@@ -1636,11 +2026,16 @@ pub fn nav_init(h: HWND) {
     ];
     for (lbl, id, g) in known {
         let Some(p) = crate::sh::known_dir(id).filter(|p| p.is_dir()) else { continue };
-        v.push(NavItem { title: lbl.into(), path: p, glyph: g, cap: None });
+        v.push(NavItem { title: lbl.into(), path: p, glyph: g, cap: None, icon_idx: -1 });
     }
+    let cur_cfg = cfg::get();
     for p in pins() {
         if p.is_dir() {
-            v.push(NavItem { title: p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()), path: p, glyph: "\u{E718}", cap: None });
+            let icon_idx = if cur_cfg.pinned_folder_icons { crate::icon_of(&p, true) } else { -1 };
+            if cur_cfg.pinned_folder_icons && cur_cfg.custom_icons {
+                crate::queue_nav_icon(p.clone());
+            }
+            v.push(NavItem { title: p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()), path: p, glyph: "\u{E718}", cap: None, icon_idx });
         }
     }
     v.push(head(t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑", es: "Este equipo")));
@@ -1653,7 +2048,7 @@ pub fn nav_init(h: HWND) {
             let root = format!("{letter}:\\");
             let ty = GetDriveTypeW(w(&root).as_ptr());
             if ty == 4 {
-                v.push(NavItem { title: tf!("Сетевой диск ({}:)", "Network Drive ({}:)", ja: "ネットワーク ドライブ ({}:)", pt: "Unidade de rede ({}:)", zh: "网络驱动器（{}:）", es: "Unidad de red ({}:)", letter), path: PathBuf::from(root), glyph: "\u{E8CE}", cap: None });
+                v.push(NavItem { title: tf!("Сетевой диск ({}:)", "Network Drive ({}:)", ja: "ネットワーク ドライブ ({}:)", pt: "Unidade de rede ({}:)", zh: "网络驱动器（{}:）", es: "Unidad de red ({}:)", letter), path: PathBuf::from(root), glyph: "\u{E8CE}", cap: None, icon_idx: -1 });
                 continue;
             }
             if !matches!(ty, 2 | 3) { continue; }
@@ -1663,11 +2058,11 @@ pub fn nav_init(h: HWND) {
             let (mut free, mut total) = (0u64, 0u64);
             let cap = (GetDiskFreeSpaceExW(w(&root).as_ptr(), &mut free, &mut total, ptr::null_mut()) != 0 && total > 0).then_some((free, total));
             let base = if name.is_empty() { t!("Локальный диск", "Local Disk", ja: "ローカル ディスク", pt: "Disco local", zh: "本地磁盘", es: "Disco local") } else { &name };
-            v.push(NavItem { title: format!("{base} ({letter}:)"), path: PathBuf::from(root), glyph: "\u{EDA2}", cap });
+            v.push(NavItem { title: format!("{base} ({letter}:)"), path: PathBuf::from(root), glyph: "\u{EDA2}", cap, icon_idx: -1 });
         }
     }
     if !crate::sh::portable_devices().is_empty() {
-        v.push(NavItem { title: crate::sh::PORTABLE.into(), path: PathBuf::from(crate::sh::PORTABLE), glyph: "\u{E8EA}", cap: None });
+        v.push(NavItem { title: crate::sh::PORTABLE.into(), path: PathBuf::from(crate::sh::PORTABLE), glyph: "\u{E8EA}", cap: None, icon_idx: -1 });
     }
     NAV.with_borrow_mut(|n| *n = v);
     clamp_nav_scroll(h);
@@ -1759,8 +2154,16 @@ unsafe fn paint_nav(hwnd: HWND) {
             if th.max(ta) > 0.01 || p > 0.0 { fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.3 * p), sc(10)); }
             if ta > 0.01 { fill(dc, rc(r.left, y + sc(10), r.left + sc(3), y + hgt - sc(10)), mix(pal().active, pal().accent, ta), sc(3)); }
             let line = rc(r.left, y, r.right, y + sc(NAV_ROW));
-            SelectObject(dc, f_glyph);
-            text(dc, it.glyph, rc(r.left + sc(10), line.top, r.left + sc(40), line.bottom), mix(pal().dim, pal().accent, ta), DT_CENTER);
+            let show_pinned_icons = cfg::get().pinned_folder_icons;
+            let sys_il = if show_pinned_icons && it.icon_idx >= 0 { sys_small_il() } else { 0 };
+            if sys_il != 0 {
+                let (mut iw, mut ih) = (0, 0);
+                ImageList_GetIconSize(sys_il as _, &mut iw, &mut ih);
+                ImageList_Draw(sys_il as _, it.icon_idx, dc, r.left + sc(16), (line.top + line.bottom - ih) / 2, ILD_TRANSPARENT);
+            } else {
+                SelectObject(dc, f_glyph);
+                text(dc, it.glyph, rc(r.left + sc(10), line.top, r.left + sc(40), line.bottom), mix(pal().dim, pal().accent, ta), DT_CENTER);
+            }
             SelectObject(dc, f_txt);
             text(dc, &it.title, rc(r.left + sc(48), line.top, r.right - sc(8), line.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);
             if let Some((free, total)) = it.cap {
@@ -1876,22 +2279,22 @@ mod tests {
         use std::time::{Duration, Instant};
         let t0 = Instant::now();
         let mut s = SmoothScroll::default();
-        s.impulse(0.0, 2000.0, 108.0, 1, Some(36.0), t0);
-        assert_eq!(s.target, 108.0);
-        // First 8ms frame eases in (no abrupt teleport); peaks slightly later, never overshoots target
+        s.impulse(0.0, 2000.0, 108.5, 1, None, t0);
+        assert_eq!(s.target, 108.5);
+        // First 8ms frame eases in (no abrupt teleport); peaks slightly later, never overshoots arbitrary sub-row target
         let p1 = s.step(t0 + Duration::from_millis(8), 2000.0);
         let p2 = s.step(t0 + Duration::from_millis(16), 2000.0);
         assert!(p1 > 0.0 && p1 < 15.0, "first step={p1}");
         assert!(p2 - p1 > p1, "eases in smoothly: d1={p1}, d2={}", p2 - p1);
-        // Rapid consecutive wheel spins ramp acceleration up to 3x
-        s.impulse(s.pos, 2000.0, 108.0, 1, Some(36.0), t0 + Duration::from_millis(30));
+        // Rapid consecutive wheel spins ramp acceleration up to 3x and stop at ANY pixel position (no block snap)
+        s.impulse(s.pos, 2000.0, 100.0, 1, None, t0 + Duration::from_millis(30));
         assert!(s.accel > 1.2);
-        s.impulse(s.pos, 2000.0, 108.0, 1, Some(36.0), t0 + Duration::from_millis(60));
-        s.impulse(s.pos, 2000.0, 108.0, 1, Some(36.0), t0 + Duration::from_millis(90));
-        s.impulse(s.pos, 2000.0, 108.0, 1, Some(36.0), t0 + Duration::from_millis(120));
+        s.impulse(s.pos, 2000.0, 100.0, 1, None, t0 + Duration::from_millis(60));
+        s.impulse(s.pos, 2000.0, 100.0, 1, None, t0 + Duration::from_millis(90));
+        s.impulse(s.pos, 2000.0, 100.0, 1, None, t0 + Duration::from_millis(120));
         assert!(s.accel <= 3.0);
-        // Settle cleanly onto target with zero overshoot
         let target = s.target;
+        assert!(target.fract().abs() > 0.01, "expected arbitrary non-block target={target}");
         let mut cur_t = t0 + Duration::from_millis(120);
         while s.active {
             cur_t += Duration::from_millis(8);
@@ -1900,7 +2303,7 @@ mod tests {
         }
         assert_eq!(s.pos, target);
         // Reversing direction resets acceleration cleanly
-        s.impulse(s.pos, 2000.0, 108.0, -1, Some(36.0), cur_t + Duration::from_millis(20));
+        s.impulse(s.pos, 2000.0, 108.0, -1, None, cur_t + Duration::from_millis(20));
         assert_eq!(s.accel, 1.0);
     }
 }

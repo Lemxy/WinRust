@@ -156,10 +156,12 @@ const WM_THUMB: u32 = WM_APP + 2; // worker -> UI: wp = Box<(era, row, HBITMAP)>
 const WM_ICON: u32 = WM_APP + 10; // icon worker -> UI: wp = Box<(era, row, iIcon)>
 const WM_META: u32 = WM_APP + 11; // metadata worker -> UI: wp = Box<(era, row, Option<(u32, u32)>, u64)>
 pub(crate) const WM_CFG_CHANGED: u32 = WM_APP + 12; // settings_ui -> main window: config changed
+const WM_NAV_ICON: u32 = WM_APP + 13; // nav icon worker -> UI: wp = Box<(PathBuf, iIcon)>
 static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // bumped on every new listing; stale workers skip
 static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf, i32)>> = std::sync::OnceLock::new();
 static ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf)>> = std::sync::OnceLock::new();
+static NAV_ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<PathBuf>> = std::sync::OnceLock::new();
 static META_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf)>> = std::sync::OnceLock::new();
 const WM_GO: u32 = WM_APP + 1; // address bar: Enter (wp 13) / Esc (wp 27)
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -848,7 +850,12 @@ fn select_row(name: &str) {
         put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize); // the shell selects it alone
         it.state = LVIS_SELECTED | LVIS_FOCUSED;
         put(list, LVM_SETITEMSTATE, i, &it as *const _ as isize);
-        put(list, LVM_ENSUREVISIBLE, i, 0);
+        if ui::smooth_details_on() {
+            ui::ensure_row_visible_smooth(list, i as isize);
+            InvalidateRect(list, ptr::null(), 0);
+        } else {
+            put(list, LVM_ENSUREVISIBLE, i, 0);
+        }
     }
 }
 
@@ -877,7 +884,7 @@ pub fn cur_dir() -> PathBuf { ST.with_borrow(|st| st.dir.clone()) }
 /// Fast system image-list index using file attributes only (zero disk I/O), except Recycle Bin stock icon.
 /// Custom icons for folders (`desktop.ini`) and programs/shortcuts (`.exe`, `.lnk`, `.ico`, ...) are loaded
 /// asynchronously via [`queue_custom_icon`].
-fn icon_of(p: &Path, dir: bool) -> i32 {
+pub(crate) fn icon_of(p: &Path, dir: bool) -> i32 {
     if is_bin(p) {
         use windows_sys::Win32::UI::Shell::{SHGSI_SYSICONINDEX, SHSTOCKICONINFO, SIID_RECYCLER, SIID_RECYCLERFULL, SHGetStockIconInfo};
         let mut si: SHSTOCKICONINFO = unsafe { std::mem::zeroed() };
@@ -931,6 +938,40 @@ pub(crate) fn queue_custom_icon(row_idx: usize, path: PathBuf) {
         tx
     });
     let _ = tx.send((era, row_idx, path));
+}
+
+/// Resolves custom `desktop.ini` icons for Quick Access pinned folders off the UI thread on one serialized worker.
+pub(crate) fn queue_nav_icon(path: PathBuf) {
+    let tx = NAV_ICON_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(ptr::null(), 2); // COINIT_APARTMENTTHREADED
+            for p in rx {
+                let c = cfg::get();
+                if !c.pinned_folder_icons || !c.custom_icons {
+                    continue;
+                }
+                let has_custom_attr = fs::metadata(&p)
+                    .map(|m| m.file_attributes() & (0x01 | 0x04) != 0)
+                    .unwrap_or(false);
+                if !has_custom_attr {
+                    continue;
+                }
+                let hw = MAIN_HWND.load(Relaxed) as HWND;
+                if hw.is_null() {
+                    continue;
+                }
+                let mut fi: SHFILEINFOW = std::mem::zeroed();
+                let res = SHGetFileInfoW(w(&p.to_string_lossy()).as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+                if res != 0 && fi.iIcon >= 0 {
+                    let b = Box::new((p, fi.iIcon));
+                    PostMessageW(hw, WM_NAV_ICON, Box::into_raw(b) as usize, 0);
+                }
+            }
+        });
+        tx
+    });
+    let _ = tx.send(path);
 }
 
 /// Enqueues a header-only dimensions/EXIF probe on the single background metadata worker (never reads full media).
@@ -1062,10 +1103,14 @@ fn load(h: HWND, dir: PathBuf) {
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
         put(list, LVM_SETITEMSTATE, usize::MAX, &none as *const _ as isize); // rows moved: selection would hit others
         put(list, LVM_SETITEMCOUNT, n, 2); // LVSICF_NOSCROLL
+        unsafe { ui::sync_smooth_scroll(list); }
     } else {
         put(list, LVM_DELETEALLITEMS, 0, 0);
         if desk() { desk::fill(list, n); } else { put(list, LVM_SETITEMCOUNT, n, 0); }
-        if !desk() { ui::start_folder_anim(list); }
+        if !desk() {
+            ui::reset_smooth_scroll(list);
+            ui::start_folder_anim(list);
+        }
     }
     folder_sizes(h, dir, ST.with_borrow(|st| st.rows.iter().filter(|r| r.dir && !r.hdr).map(|r| r.name.clone()).collect()));
 }
@@ -1289,7 +1334,7 @@ fn set_view(h: HWND, mode: cfg::ViewMode) {
                 if old != 0 { ImageList_Destroy(old as _); }
             }
             if mode == cfg::ViewMode::Tiles {
-                put(list, LVM_SETICONSPACING, 0, ((ui::sc(68) as isize) << 16) | ui::sc(258) as isize);
+                put(list, LVM_SETICONSPACING, 0, ((ui::sc(74) as isize) << 16) | ui::sc(258) as isize);
             } else {
                 put(list, LVM_SETICONSPACING, 0, (((px + ui::sc(44)) as isize) << 16) | (px + ui::sc(28)) as isize);
             }
@@ -1303,6 +1348,7 @@ fn set_view(h: HWND, mode: cfg::ViewMode) {
         put(list, LVM_SETVIEW, lv_view as usize, 0);
         if mode == cfg::ViewMode::Details {
             ui::fit_columns(list);
+            ui::reset_smooth_scroll(list);
         }
         if !tab.is_null() { InvalidateRect(tab, ptr::null(), 0); }
         ui::status_dirty(h);
@@ -1903,9 +1949,7 @@ mod sh {
             }
             let list = super::ST.with_borrow(|st| st.list);
             unsafe { ScreenToClient(list, &mut p) };
-            let mut ht: super::LVHITTESTINFO = unsafe { std::mem::zeroed() };
-            ht.pt = p;
-            let i = super::put(list, super::LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+            let i = unsafe { super::ui::hit_row(list, p) };
             let row = super::ST.with_borrow(|st| usize::try_from(i).ok().and_then(|i| st.rows.get(i)).filter(|r| (r.dir || r.name == super::BIN) && !r.hdr).map(|r| st.dir.join(&r.name)));
             // a folder that is being dragged is no target for itself
             let row = row.filter(|t| !self.dragged.borrow().contains(t));
@@ -1925,6 +1969,9 @@ mod sh {
                 it.state = state;
                 super::put(list, super::LVM_SETITEMSTATE, row as usize, &it as *const _ as isize);
                 super::put(list, super::LVM_REDRAWITEMS, row as usize, row);
+            }
+            if super::ui::smooth_details_on() {
+                unsafe { let _ = windows_sys::Win32::Graphics::Gdi::InvalidateRect(list as _, std::ptr::null(), 0); }
             }
         }
 
@@ -2438,7 +2485,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     let himl = ImageList_Create(px, px, ILC_COLOR32, 64, 64);
                     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
                     if init_cfg.view == cfg::ViewMode::Tiles {
-                        put(list, LVM_SETICONSPACING, 0, ((ui::sc(68) as isize) << 16) | ui::sc(258) as isize);
+                        put(list, LVM_SETICONSPACING, 0, ((ui::sc(74) as isize) << 16) | ui::sc(258) as isize);
                     } else {
                         put(list, LVM_SETICONSPACING, 0, (((px + ui::sc(44)) as isize) << 16) | (px + ui::sc(28)) as isize);
                     }
@@ -2508,9 +2555,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 GetCursorPos(&mut pt);
                 if WindowFromPoint(pt) == list {
                     ScreenToClient(list, &mut pt);
-                    let mut ht: LVHITTESTINFO = std::mem::zeroed();
-                    ht.pt = pt;
-                    let i = put(list, LVM_SUBITEMHITTEST, 0, &mut ht as *mut _ as isize);
+                    let i = ui::hit_row(list, pt);
                     let dir = ST.with_borrow(|st| usize::try_from(i).ok().and_then(|i| st.rows.get(i)).filter(|r| r.dir && !r.hdr).map(|r| st.dir.join(&r.name)));
                     if let Some(d) = dir { tab_open(d); }
                 }
@@ -2524,6 +2569,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     desk::size_workerw(cw, ch);
                 } else {
                     ui::layout_children(cw, ch);
+                    ui::sync_smooth_scroll(list);
                     InvalidateRect(h, ptr::null(), 0);
                 }
                 0
@@ -2585,6 +2631,41 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     24 => settings_ui::open(h),
                     25 => tab_close_at(h, lp as usize),
                     26 => columns_menu(h),
+                    27 => {
+                        if lp < 0 {
+                            PostMessageW(h, WM_NAV, 4, 0);
+                        } else {
+                            let hit = ST.with_borrow(|st| {
+                                usize::try_from(lp).ok().and_then(|i| st.rows.get(i)).filter(|r| !r.hdr).map(|r| (st.dir.join(&r.name), r.dir))
+                            });
+                            if let Some((p, is_dir)) = hit {
+                                activate(h, p, is_dir);
+                            }
+                        }
+                    }
+                    28 => {
+                        let (_, dir, paths) = selected();
+                        if !paths.is_empty() { item_menu(h, &dir, &paths); } else { bg_menu(h); }
+                    }
+                    29 => {
+                        let dir = ST.with_borrow(|st| {
+                            usize::try_from(lp).ok().and_then(|i| st.rows.get(i)).filter(|r| r.dir && !r.hdr).map(|r| st.dir.join(&r.name))
+                        });
+                        if let Some(d) = dir {
+                            tab_open(d);
+                        }
+                    }
+                    30 => {
+                        let (_, _, paths) = selected();
+                        match real_paths(&paths) {
+                            Ok(p) if !p.is_empty() => {
+                                let _ = sh::drag(h, &p);
+                                reload(h);
+                            }
+                            Err(e) => warn(h, &e),
+                            _ => {}
+                        }
+                    }
                     _ => {}
                 }
                 0
@@ -2766,10 +2847,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         reload(h);
                     }
                     LVN_BEGINLABELEDITW => {
-                        let hdr = ST.with_borrow(|st| usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.hdr));
-                        if hdr || ST.with_borrow(|st| usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.name == BIN)) { return 1; } // a heading or the Recycle Bin cannot be renamed
-                        let e = SendMessageW(ST.with_borrow(|st| st.list), LVM_GETEDITCONTROL, 0, 0) as HWND;
-                        if e != 0 as HWND { LABEL_OLD.store(SetWindowLongPtrW(e, GWLP_WNDPROC, label_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed); }
+                        let item_i = (*(lp as *const NMLVDISPINFOW)).item.iItem;
+                        let hdr = ST.with_borrow(|st| usize::try_from(item_i).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.hdr));
+                        if hdr || ST.with_borrow(|st| usize::try_from(item_i).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.name == BIN)) { return 1; } // a heading or the Recycle Bin cannot be renamed
+                        let list = ST.with_borrow(|st| st.list);
+                        let e = SendMessageW(list, LVM_GETEDITCONTROL, 0, 0) as HWND;
+                        if e != 0 as HWND {
+                            LABEL_OLD.store(SetWindowLongPtrW(e, GWLP_WNDPROC, label_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
+                            if let Ok(idx) = usize::try_from(item_i) {
+                                ui::position_smooth_edit(list, e, idx);
+                            }
+                        }
                     }
                     LVN_ENDLABELEDITW => {
                         let it = &(*(lp as *const NMLVDISPINFOW)).item;
@@ -2781,6 +2869,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 PostMessageW(h, WM_APP, 0, 0); // reload after the edit control is gone
                             }
                         }
+                        ui::sync_smooth_scroll(ST.with_borrow(|st| st.list));
                     }
                     _ => {}
                 }
@@ -2852,6 +2941,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 0
             }
+            WM_NAV_ICON => {
+                let (p, icon_idx) = *Box::from_raw(wp as *mut (PathBuf, i32));
+                ui::set_nav_icon(&p, icon_idx);
+                0
+            }
             WM_CFG_CHANGED => {
                 let new_cfg = cfg::get();
                 let (list, cur_view, cols_changed) = ST.with_borrow(|st| (st.list, st.view, st.cols != new_cfg.cols));
@@ -2872,6 +2966,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     }
                 });
                 ui::restyle(h);
+                ui::nav_refresh();
+                ui::sync_smooth_scroll(list);
                 ui::status_dirty(h);
                 0
             }

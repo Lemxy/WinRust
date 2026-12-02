@@ -37,6 +37,7 @@ const ID_CUSTOM_ICONS: usize = 8;
 const ID_FOLDER_SIZES: usize = 9;
 const ID_RESET: usize = 10;
 const ID_CLOSE: usize = 11;
+const ID_PINNED_ICONS: usize = 12;
 const ID_VIEW_BASE: usize = 100;
 const ID_COL_BASE: usize = 200;
 const ID_DENSITY_BASE: usize = 300;
@@ -367,6 +368,14 @@ unsafe fn paint(hwnd: HWND) {
         &mut hits,
     );
     draw_toggle(
+        ID_PINNED_ICONS,
+        t!("Значки папок в быстром доступе", "Folder icons in Quick Access", ja: "クイック アクセスのフォルダー アイコン", pt: "Ícones de pasta no Acesso rápido", zh: "快速访问中的文件夹图标", es: "Iconos de carpeta en Acceso rápido"),
+        t!("Показывает жёлтую папку Windows или особый значок desktop.ini в боковой панели", "Shows the Windows yellow folder or custom desktop.ini icon in the sidebar", ja: "サイドバーに黄色いフォルダーまたは desktop.ini アイコンを表示します", pt: "Mostra a pasta amarela do Windows ou ícone personalizado na barra lateral", zh: "在侧边栏中显示 Windows 黄色文件夹或自定义图标", es: "Muestra el icono de carpeta amarilla de Windows o su icono personalizado en la barra lateral"),
+        cfg.pinned_folder_icons,
+        &mut y,
+        &mut hits,
+    );
+    draw_toggle(
         ID_FOLDER_SIZES,
         t!("Считать размер папок на SSD", "Calculate folder sizes on SSDs", ja: "SSD 上のフォルダー サイズを計算", pt: "Calcular tamanho das pastas em SSD", zh: "在 SSD 上计算文件夹大小", es: "Calcular tamaño de carpetas en SSD"),
         t!("Механические HDD всегда пропускаются для стабильной работы диска", "Spinning HDDs are always skipped to avoid disk disconnects or stalls", ja: "HDD は安定性のため常にスキップされます", pt: "Discos rígidos mecânicos (HDD) são sempre ignorados por estabilidade", zh: "为保证磁盘稳定，始终跳过机械硬盘 (HDD)", es: "Los discos mecánicos HDD siempre se omiten por estabilidad"),
@@ -491,6 +500,9 @@ unsafe fn handle_click(hwnd: HWND, id: usize) {
         }
         ID_CUSTOM_ICONS => {
             cfg::update(|c| c.custom_icons = !c.custom_icons);
+        }
+        ID_PINNED_ICONS => {
+            cfg::update(|c| c.pinned_folder_icons = !c.pinned_folder_icons);
         }
         ID_FOLDER_SIZES => {
             cfg::update(|c| c.folder_sizes_ssd = !c.folder_sizes_ssd);

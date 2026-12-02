@@ -271,6 +271,7 @@ pub struct Config {
     pub enhanced_hover: bool,
     pub density: Density,
     pub custom_icons: bool,
+    pub pinned_folder_icons: bool,
     pub folder_sizes_ssd: bool,
 }
 
@@ -287,6 +288,7 @@ impl Default for Config {
             enhanced_hover: false,
             density: Density::Normal,
             custom_icons: true,
+            pinned_folder_icons: true,
             folder_sizes_ssd: true,
         }
     }
@@ -345,6 +347,7 @@ pub fn parse(s: &str) -> Config {
                 }
             }
             "custom_icons" => cfg.custom_icons = b(v),
+            "pinned_folder_icons" => cfg.pinned_folder_icons = b(v),
             "folder_sizes_ssd" => cfg.folder_sizes_ssd = b(v),
             _ => {}
         }
@@ -356,7 +359,7 @@ pub fn format(cfg: &Config) -> String {
     let flag = |v: bool| if v { "1" } else { "0" };
     let cols = cfg.cols.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(",");
     format!(
-        "view={}\ncols={cols}\nuse_inter={}\nsmooth_scroll={}\nanim_folder={}\nanim_tab={}\nzebra={}\nenhanced_hover={}\ndensity={}\ncustom_icons={}\nfolder_sizes_ssd={}\n",
+        "view={}\ncols={cols}\nuse_inter={}\nsmooth_scroll={}\nanim_folder={}\nanim_tab={}\nzebra={}\nenhanced_hover={}\ndensity={}\ncustom_icons={}\npinned_folder_icons={}\nfolder_sizes_ssd={}\n",
         cfg.view.as_str(),
         flag(cfg.use_inter),
         flag(cfg.smooth_scroll),
@@ -366,6 +369,7 @@ pub fn format(cfg: &Config) -> String {
         flag(cfg.enhanced_hover),
         cfg.density.as_str(),
         flag(cfg.custom_icons),
+        flag(cfg.pinned_folder_icons),
         flag(cfg.folder_sizes_ssd),
     )
 }
@@ -426,6 +430,7 @@ mod tests {
         assert!(!c.enhanced_hover);
         assert_eq!(c.density, Density::Normal);
         assert!(c.custom_icons);
+        assert!(c.pinned_folder_icons);
         assert!(c.folder_sizes_ssd);
     }
 
@@ -442,6 +447,7 @@ mod tests {
             enhanced_hover: true,
             density: Density::Comfortable,
             custom_icons: false,
+            pinned_folder_icons: false,
             folder_sizes_ssd: false,
         };
         let s = format(&c);
