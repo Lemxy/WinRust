@@ -114,6 +114,7 @@ thread_local! {
     static PRESS_ROW: Cell<Option<usize>> = const { Cell::new(None) }; // already-selected row pressed without modifiers
     static LIST_BACKBUF: Cell<(isize, isize, isize, i32, i32)> = const { Cell::new((0, 0, 0, 0, 0)) }; // (hdc, hbmp, old_bmp, w, h)
     static LAST_SB_POS: Cell<i32> = const { Cell::new(i32::MIN) }; // avoids redundant SetScrollInfo calls on identical ticks
+    static LAST_SB_TICK: Cell<u64> = const { Cell::new(0) }; // throttles non-client scrollbar repaints during smooth scroll
     static FOLDER_ANIM_T0: Cell<u64> = const { Cell::new(0) }; // folder-open transition start tick
     static CLOSING_TAB: Cell<Option<(usize, u64)>> = const { Cell::new(None) }; // tab index collapsing smoothly
 }
@@ -156,9 +157,9 @@ fn start_smooth_pacer(hwnd: HWND) {
         return;
     }
     SMOOTH_HWND.store(hwnd as isize, Relaxed);
-    SMOOTH_PENDING.store(false, Relaxed);
     let (lock, cvar) = smooth_pacer_state();
     if let Ok(mut running) = lock.lock() && !*running {
+        SMOOTH_PENDING.store(false, Relaxed);
         *running = true;
         cvar.notify_all();
     }
@@ -215,7 +216,8 @@ impl SmoothScroll {
         }
         if self.last_dir != 0 && dir != self.last_dir {
             self.target = self.pos;
-            self.vel *= 0.2;
+            self.vel = 0.0;
+            self.accel = 1.0;
         }
         self.last_dir = dir;
         self.last_wheel = Some(now);
@@ -228,24 +230,22 @@ impl SmoothScroll {
         self.target = next;
     }
 
-    /// Advances the spring by elapsed time, returning the updated pixel position. Clears `active` when settled.
+    /// Advances smooth scroll via instant-response exponential ease-out (`RATE = 18.0`), settling cleanly at `target`.
     pub(crate) fn step(&mut self, now: std::time::Instant, max_pos: f32) -> f32 {
-        const OMEGA: f32 = 16.5;
+        const RATE: f32 = 18.0;
         let max_pos = max_pos.max(0.0);
         self.target = self.target.clamp(0.0, max_pos);
         let dt = self
             .last_tick
             .map_or(0.008, |t| now.duration_since(t).as_secs_f32())
-            .clamp(0.001, 0.032);
+            .clamp(0.001, 0.05);
         self.last_tick = Some(now);
 
-        let x = self.pos - self.target;
-        let e = (-OMEGA * dt).exp();
-        let c2 = self.vel + OMEGA * x;
-        self.pos = (self.target + (x + c2 * dt) * e).clamp(0.0, max_pos);
-        self.vel = (c2 - OMEGA * (x + c2 * dt)) * e;
+        let alpha = 1.0 - (-RATE * dt).exp();
+        let diff = self.target - self.pos;
+        self.pos = (self.pos + diff * alpha).clamp(0.0, max_pos);
 
-        if (self.target - self.pos).abs() < 0.35 && self.vel.abs() < 8.0 {
+        if (self.target - self.pos).abs() < 0.35 {
             self.pos = self.target;
             self.vel = 0.0;
             self.active = false;
@@ -405,16 +405,25 @@ unsafe fn smooth_details_bounds(list: HWND) -> (i32, i32, i32, i32, f32) {
     (hdr_bot, view_h, rh, count, max_pos)
 }
 
-unsafe fn update_vert_sb_pos(list: HWND, pos: i32) {
+unsafe fn update_vert_sb_pos_throttled(list: HWND, pos: i32, force: bool) {
     if LAST_SB_POS.get() == pos {
         return;
     }
+    let t = now();
+    if !force && t.saturating_sub(LAST_SB_TICK.get()) < 16 {
+        return;
+    }
+    LAST_SB_TICK.set(t);
     LAST_SB_POS.set(pos);
     let mut si: SCROLLINFO = std::mem::zeroed();
     si.cbSize = size_of::<SCROLLINFO>() as u32;
     si.fMask = SIF_POS;
     si.nPos = pos;
     SetScrollInfo(list, SB_VERT as i32, &si, 1);
+}
+
+unsafe fn update_vert_sb_pos(list: HWND, pos: i32) {
+    update_vert_sb_pos_throttled(list, pos, true);
 }
 
 /// Clamps `SCROLL_Y` to current content bounds and synchronizes the Win32 vertical scrollbar (`SB_VERT`) in pixels.
@@ -1359,9 +1368,25 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             let dir: i8 = if delta > 0 { -1 } else { 1 };
             let ticks = (delta.abs() as f32 / 120.0).max(0.25);
             if smooth_det {
-                let (_, _, rh, _, max_pos) = smooth_details_bounds(h);
+                let (hdr_bot, _, rh, _, max_pos) = smooth_details_bounds(h);
                 if max_pos > 0.0 {
-                    SMOOTH.with_borrow_mut(|s| s.impulse(SCROLL_Y.get(), max_pos, rh as f32 * 3.0 * ticks, dir, None, now_inst));
+                    let first_pos = SMOOTH.with_borrow_mut(|s| {
+                        let was_active = s.active;
+                        s.impulse(SCROLL_Y.get(), max_pos, rh as f32 * 3.0 * ticks, dir, None, now_inst);
+                        if !was_active {
+                            s.last_tick = Some(now_inst - std::time::Duration::from_millis(6));
+                            Some(s.step(now_inst, max_pos))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(p) = first_pos {
+                        SCROLL_Y.set(p);
+                        update_vert_sb_pos_throttled(h, p.round() as i32, false);
+                        let mut cr: RECT = std::mem::zeroed();
+                        GetClientRect(h, &mut cr);
+                        InvalidateRect(h, &rc(0, hdr_bot, cr.right, cr.bottom), 0);
+                    }
                     start_smooth_pacer(h);
                 }
             } else if view == ViewMode::List {
@@ -1380,7 +1405,6 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             return 0;
         }
     } else if m == WM_SMOOTH_TICK {
-        SMOOTH_PENDING.store(false, Relaxed);
         let view = ST.with(|c| c.try_borrow().map_or(ViewMode::Details, |s| s.view));
         let now_inst = std::time::Instant::now();
         if smooth_det {
@@ -1390,11 +1414,10 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 (p, s.active)
             });
             SCROLL_Y.set(new_pos);
-            update_vert_sb_pos(h, new_pos.round() as i32);
+            update_vert_sb_pos_throttled(h, new_pos.round() as i32, !active);
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(h, &mut cr);
             InvalidateRect(h, &rc(0, hdr_bot, cr.right, cr.bottom), 0);
-            UpdateWindow(h);
             if !active {
                 stop_smooth_pacer();
             }
@@ -1420,6 +1443,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 stop_smooth_pacer();
             }
         }
+        SMOOTH_PENDING.store(false, Relaxed);
         return 0;
     } else if m == WM_DESTROY {
         stop_smooth_pacer();
@@ -1633,7 +1657,7 @@ pub(crate) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
 pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     SetTextColor(dc, c);
     let dt = flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-    if s.is_empty() || !cfg::use_inter() || !INTER_LOADED.load(Relaxed) || s.is_ascii() {
+    if s.is_empty() || !cfg::use_inter() || !INTER_LOADED.load(Relaxed) || s.chars().all(|ch| (ch as u32) <= 0x024F) {
         let mut stack = [0u16; 128];
         let mut n = 0usize;
         for u in s.encode_utf16() {
@@ -2490,11 +2514,11 @@ mod tests {
         let mut s = SmoothScroll::default();
         s.impulse(0.0, 2000.0, 108.5, 1, None, t0);
         assert_eq!(s.target, 108.5);
-        // First 8ms frame eases in (no abrupt teleport); peaks slightly later, never overshoots arbitrary sub-row target
+        // Immediate exponential response on frame 1 (zero ramp-in lag), smoothly decelerating without overshoot
         let p1 = s.step(t0 + Duration::from_millis(8), 2000.0);
         let p2 = s.step(t0 + Duration::from_millis(16), 2000.0);
-        assert!(p1 > 0.0 && p1 < 15.0, "first step={p1}");
-        assert!(p2 - p1 > p1, "eases in smoothly: d1={p1}, d2={}", p2 - p1);
+        assert!(p1 > 8.0, "instant frame-1 response expected, got p1={p1}");
+        assert!(p2 - p1 < p1, "smooth exponential ease-out: d1={p1}, d2={}", p2 - p1);
         // Rapid consecutive wheel spins ramp acceleration up to 3x and stop at ANY pixel position (no block snap)
         s.impulse(s.pos, 2000.0, 100.0, 1, None, t0 + Duration::from_millis(30));
         assert!(s.accel > 1.2);
@@ -2511,7 +2535,7 @@ mod tests {
             assert!(p <= target + 0.05, "overshoot: p={p} > target={target}");
         }
         assert_eq!(s.pos, target);
-        // Reversing direction resets acceleration cleanly
+        // Reversing direction immediately snaps target and resets acceleration cleanly
         s.impulse(s.pos, 2000.0, 108.0, -1, None, cur_t + Duration::from_millis(20));
         assert_eq!(s.accel, 1.0);
     }
