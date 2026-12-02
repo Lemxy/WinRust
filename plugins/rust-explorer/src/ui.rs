@@ -95,9 +95,104 @@ thread_local! {
     static PRESS: Cell<(i32, u64)> = const { Cell::new((i32::MIN, 0)) };
     static BRUSH: Cell<isize> = const { Cell::new(0) }; // address box background
     static LIST_FONT: Cell<isize> = const { Cell::new(0) }; // owned SysListView32 HFONT (deleted on restyle)
-    static SCROLL_REM: Cell<f32> = const { Cell::new(0.0) }; // pending smooth-scroll pixels
+    static SMOOTH: RefCell<SmoothScroll> = RefCell::new(SmoothScroll::default()); // list pixel-by-pixel spring scroller
+    static SCROLL_SUB: Cell<f32> = const { Cell::new(0.0) }; // sub-row px offset in Details view [0, row_h)
+    static LAST_DRAWN_ROW: Cell<isize> = const { Cell::new(-1) }; // last Details item drawn in ITEMPREPAINT
     static FOLDER_ANIM_T0: Cell<u64> = const { Cell::new(0) }; // folder-open transition start tick
     static CLOSING_TAB: Cell<Option<(usize, u64)>> = const { Cell::new(None) }; // tab index collapsing smoothly
+}
+
+/// Critically-damped spring scroller with wheel-speed acceleration for 120fps silky-smooth gliding.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct SmoothScroll {
+    pub active: bool,
+    pub pos: f32,
+    pub target: f32,
+    pub vel: f32,
+    pub last_tick: Option<std::time::Instant>,
+    pub last_wheel: Option<std::time::Instant>,
+    pub accel: f32,
+    pub last_dir: i8,
+    pub carry: f32,
+}
+
+impl SmoothScroll {
+    /// Applies a mouse-wheel impulse (`dir` = +1 down/right, -1 up/left) ramping acceleration on rapid spins.
+    pub(crate) fn impulse(
+        &mut self,
+        cur_pos: f32,
+        max_pos: f32,
+        base_px: f32,
+        dir: i8,
+        snap_step: Option<f32>,
+        now: std::time::Instant,
+    ) {
+        if dir == 0 || max_pos <= 0.0 {
+            return;
+        }
+        if !self.active {
+            self.pos = cur_pos.clamp(0.0, max_pos);
+            self.target = self.pos;
+            self.vel = 0.0;
+            self.last_tick = Some(now);
+            self.carry = 0.0;
+        }
+        if dir == self.last_dir
+            && self.last_wheel.is_some_and(|t| now.duration_since(t).as_millis() < 220)
+        {
+            self.accel = (self.accel.max(1.0) * 1.32).min(3.0);
+        } else {
+            self.accel = 1.0;
+        }
+        if self.last_dir != 0 && dir != self.last_dir {
+            self.target = self.pos;
+            self.vel *= 0.2;
+        }
+        self.last_dir = dir;
+        self.last_wheel = Some(now);
+        self.active = true;
+
+        let mut next = (self.target + (dir as f32) * base_px * self.accel).clamp(0.0, max_pos);
+        if let Some(step) = snap_step && step > 1.0 {
+            next = (next / step).round().mul_add(step, 0.0).clamp(0.0, max_pos);
+        }
+        self.target = next;
+    }
+
+    /// Advances the spring by elapsed time, returning the updated pixel position. Clears `active` when settled.
+    pub(crate) fn step(&mut self, now: std::time::Instant, max_pos: f32) -> f32 {
+        const OMEGA: f32 = 16.5;
+        let max_pos = max_pos.max(0.0);
+        self.target = self.target.clamp(0.0, max_pos);
+        let dt = self
+            .last_tick
+            .map_or(0.008, |t| now.duration_since(t).as_secs_f32())
+            .clamp(0.001, 0.032);
+        self.last_tick = Some(now);
+
+        let x = self.pos - self.target;
+        let e = (-OMEGA * dt).exp();
+        let c2 = self.vel + OMEGA * x;
+        self.pos = (self.target + (x + c2 * dt) * e).clamp(0.0, max_pos);
+        self.vel = (c2 - OMEGA * (x + c2 * dt)) * e;
+
+        if (self.target - self.pos).abs() < 0.35 && self.vel.abs() < 8.0 {
+            self.pos = self.target;
+            self.vel = 0.0;
+            self.active = false;
+            self.carry = 0.0;
+        }
+        self.pos
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.active = false;
+        self.vel = 0.0;
+        self.carry = 0.0;
+        self.accel = 1.0;
+        self.last_dir = 0;
+        self.last_tick = None;
+    }
 }
 
 pub fn init_scale() {
@@ -162,9 +257,15 @@ pub fn start_tab_close(tab_hwnd: HWND, idx: usize) {
 }
 
 pub fn cancel_smooth_scroll(list: HWND) {
-    SCROLL_REM.set(0.0);
+    SMOOTH.with_borrow_mut(|s| s.reset());
+    let had_sub = SCROLL_SUB.replace(0.0) != 0.0;
     if !list.is_null() {
-        unsafe { KillTimer(list, 11); }
+        unsafe {
+            KillTimer(list, 11);
+            if had_sub {
+                InvalidateRect(list, ptr::null(), 0);
+            }
+        }
     }
 }
 
@@ -346,6 +447,127 @@ fn col_cell_text(
     }
 }
 
+unsafe fn header_height(list: HWND) -> i32 {
+    let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+    if hdr.is_null() {
+        return 0;
+    }
+    let mut hr: RECT = std::mem::zeroed();
+    GetWindowRect(hdr, &mut hr);
+    (hr.bottom - hr.top).max(0)
+}
+
+/// Renders a single row in `Details` view at `(r_top, r_bot)` — shared between `CDDS_ITEMPREPAINT` and `CDDS_POSTPAINT`
+/// so pixel-by-pixel smooth scrolling smoothly reveals the partially-scrolled bottom row without gaps.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_details_row(
+    dc: HDC,
+    list: HWND,
+    cr: RECT,
+    i: usize,
+    r_left: i32,
+    r_top: i32,
+    r_bot: i32,
+    anim_e: f32,
+    cfg_now: &cfg::Config,
+) {
+    let need_meta = cfg_now.cols.contains(&Col::Dimensions) || cfg_now.cols.contains(&Col::Date);
+    let row = ST.with(|c| {
+        let mut st = c.try_borrow_mut().ok()?;
+        let cols = st.cols.clone();
+        let State { dir, rows, .. } = &mut *st;
+        let r = rows.get_mut(i)?;
+        if !r.hdr {
+            if r.icon < 0 {
+                r.icon = icon_of(&dir.join(&r.name), r.dir);
+            }
+            if !r.icon_asked && needs_custom_icon(&r.name, r.dir, r.attrs) {
+                r.icon_asked = true;
+                queue_custom_icon(i, dir.join(&r.name));
+            }
+            if need_meta && !r.meta_asked && !r.dir && crate::meta::is_media_ext(&r.name) {
+                r.meta_asked = true;
+                queue_meta(i, dir.join(&r.name));
+            }
+        }
+        Some((
+            r.name.clone(), r.dir, r.size, r.time, r.created, r.accessed, r.attrs,
+            r.dims, r.date_taken, r.icon, r.hdr, cols,
+        ))
+    });
+    let Some((name, is_dir, size, time, created, accessed, attrs, dims, date_taken, icon, hdr, cols)) = row else {
+        return;
+    };
+    let row_r = rc(0, r_top, cr.right, r_bot);
+    let b = CreateSolidBrush(listbg());
+    FillRect(dc, &row_r, b);
+    DeleteObject(b);
+    let slide_x = ((1.0 - anim_e) * sc(16) as f32) as i32;
+    if hdr {
+        let x0 = r_left + slide_x;
+        if FONTS.get().0 == 0 { FONTS.set((font(14, 400, active_face()), font(13, 400, active_face()))); }
+        SetBkMode(dc, TRANSPARENT as i32);
+        let of = SelectObject(dc, FONTS.get().0 as HFONT);
+        text(dc, &name[1..], rc(x0 + sc(16), r_top + sc(8), cr.right, r_bot), mix(listbg(), pal().accent, anim_e), DT_LEFT);
+        fill(dc, rc(sc(16), r_bot - 1, cr.right - sc(16), r_bot), pal().line, 0);
+        SelectObject(dc, of);
+        return;
+    }
+    let sel = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32 & (LVIS_SELECTED | LVIS_DROPHILITED) != 0;
+    let hot = ROWHOT.get() == i as isize;
+    let focus = GetFocus() == list;
+    let pill = rc(sc(6), r_top + sc(2), cr.right - sc(6), r_bot - sc(2));
+    let bg = match (sel, focus) {
+        (true, true) => mix(listbg(), pal().accent, if hot { 0.26 } else { 0.20 }),
+        (true, false) => mix(listbg(), pal().text, 0.10),
+        _ if hot => mix(listbg(), pal().text, 0.055),
+        _ if cfg_now.zebra && i % 2 == 1 => mix(listbg(), pal().text, 0.028),
+        _ => listbg(),
+    };
+    if bg != listbg() {
+        if cfg_now.enhanced_hover && (sel || hot) {
+            fill(dc, pill, mix(pal().line, pal().accent, if sel { 0.6 } else { 0.32 }), sc(10));
+            fill(dc, rc(pill.left + 1, pill.top + 1, pill.right - 1, pill.bottom - 1), mix(listbg(), bg, anim_e), sc(9));
+        } else {
+            fill(dc, pill, mix(listbg(), bg, anim_e), sc(10));
+        }
+    }
+    if sel {
+        fill(dc, rc(pill.left, pill.top + sc(8), pill.left + sc(3), pill.bottom - sc(8)), if focus { pal().accent } else { pal().dim }, sc(3));
+    }
+    let total_cols = 1 + cols.len();
+    let cw: Vec<i32> = (0..total_cols).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
+    let x: Vec<i32> = (0..total_cols).map(|k| r_left + slide_x + cw[..k].iter().sum::<i32>()).collect();
+    let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
+    let (mut iw, mut ih) = (0, 0);
+    ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
+    if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + sc(16), (r_top + r_bot - ih) / 2, ILD_TRANSPARENT); }
+    if FONTS.get().0 == 0 { FONTS.set((font(14, 400, active_face()), font(13, 400, active_face()))); }
+    let (f_name, f_det) = FONTS.get();
+    SetBkMode(dc, TRANSPARENT as i32);
+    let of = SelectObject(dc, f_name as HFONT);
+    let p = Path::new(&name);
+    let shown = if p.is_absolute() { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
+    let c0_right = x.get(1).copied().unwrap_or(cr.right) - sc(8);
+    text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r_top, c0_right, r_bot), mix(listbg(), pal().text, anim_e), DT_LEFT);
+    SelectObject(dc, f_det as HFONT);
+    let dim = mix(listbg(), if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim }, anim_e);
+    for (idx, &col) in cols.iter().enumerate() {
+        let ci = idx + 1;
+        let (cell_txt, align) = col_cell_text(col, &name, is_dir, size, time, created, accessed, attrs, dims, date_taken);
+        if cell_txt.is_empty() { continue; }
+        let (left, right) = if align & DT_RIGHT != 0 {
+            (x[ci], x[ci] + cw[ci] - sc(14))
+        } else {
+            (x[ci] + sc(10), x[ci] + cw[ci] - sc(8))
+        };
+        if right > left {
+            text(dc, &cell_txt, rc(left, r_top, right, r_bot), dim, align);
+        }
+    }
+    SelectObject(dc, of);
+}
+
 /// The details rows (and Tiles view), painted by hand (`NM_CUSTOMDRAW` of the list). Icon grid views use native rendering.
 pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let cd = &*(lp as *const NMLVCUSTOMDRAW);
@@ -357,10 +579,29 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let dc = cd.nmcd.hdc;
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
+    let cfg_now = cfg::get();
+    let anim_e = if cfg_now.anim_folder {
+        let t0 = FOLDER_ANIM_T0.get();
+        if t0 == 0 {
+            1.0
+        } else {
+            let t = (now().saturating_sub(t0) as f32 / 140.0).clamp(0.0, 1.0);
+            if t >= 1.0 { FOLDER_ANIM_T0.set(0); }
+            1.0 - (1.0 - t).powi(3)
+        }
+    } else {
+        1.0
+    };
     match cd.nmcd.dwDrawStage {
-        CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize,
+        CDDS_PREPAINT => {
+            if view == ViewMode::Details {
+                LAST_DRAWN_ROW.set(-1);
+            }
+            (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize
+        }
         CDDS_POSTPAINT => {
-            if SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) == 0 {
+            let count = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
+            if count == 0 {
                 let (f_big, f_txt) = (font(40, 400, winrust_common::style::icon_face()) as HFONT, font(14, 400, active_face()) as HFONT);
                 SetBkMode(dc, TRANSPARENT as i32);
                 let mid = cr.bottom / 3;
@@ -376,68 +617,72 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 SelectObject(dc, of);
                 DeleteObject(f_big);
                 DeleteObject(f_txt);
+            } else if view == ViewMode::Details {
+                let sub = SCROLL_SUB.get().round() as i32;
+                if sub != 0 {
+                    let hdr_bot = header_height(list);
+                    let rh = sc(row_h()).max(1);
+                    let top_idx = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+                    let r_left = -(GetScrollPos(list, SB_HORZ as i32));
+                    let saved = SaveDC(dc);
+                    IntersectClipRect(dc, 0, hdr_bot, cr.right, cr.bottom);
+                    let last = LAST_DRAWN_ROW.get();
+                    let mut idx = if last >= 0 { (last + 1) as usize } else { top_idx };
+                    let mut y = hdr_bot + ((idx as i32 - top_idx as i32) * rh) - sub;
+                    while y < cr.bottom {
+                        if idx < count {
+                            draw_details_row(dc, list, cr, idx, r_left, y, y + rh, anim_e, &cfg_now);
+                        } else {
+                            let b = CreateSolidBrush(listbg());
+                            FillRect(dc, &rc(0, y, cr.right, cr.bottom), b);
+                            DeleteObject(b);
+                            break;
+                        }
+                        idx += 1;
+                        y += rh;
+                    }
+                    RestoreDC(dc, saved);
+                }
             }
             CDRF_DODEFAULT as isize
         }
         CDDS_ITEMPREPAINT => {
             let i = cd.nmcd.dwItemSpec;
-            let cfg_now = cfg::get();
-            let anim_e = if cfg_now.anim_folder {
-                let t0 = FOLDER_ANIM_T0.get();
-                if t0 == 0 {
-                    1.0
-                } else {
-                    let t = (now().saturating_sub(t0) as f32 / 140.0).clamp(0.0, 1.0);
-                    if t >= 1.0 { FOLDER_ANIM_T0.set(0); }
-                    1.0 - (1.0 - t).powi(3)
-                }
-            } else {
-                1.0
-            };
-            let need_meta = view == ViewMode::Details && (cfg_now.cols.contains(&Col::Dimensions) || cfg_now.cols.contains(&Col::Date));
-            let row = ST.with(|c| {
-                let mut st = c.try_borrow_mut().ok()?;
-                let cols = st.cols.clone();
-                let State { dir, rows, himl, .. } = &mut *st;
-                let r = rows.get_mut(i)?;
-                if !r.hdr {
-                    if r.icon < 0 {
-                        r.icon = icon_of(&dir.join(&r.name), r.dir);
-                    }
-                    if !r.icon_asked && needs_custom_icon(&r.name, r.dir, r.attrs) {
-                        r.icon_asked = true;
-                        queue_custom_icon(i, dir.join(&r.name));
-                    }
-                    if need_meta && !r.meta_asked && !r.dir && crate::meta::is_media_ext(&r.name) {
-                        r.meta_asked = true;
-                        queue_meta(i, dir.join(&r.name));
-                    }
-                    if view == ViewMode::Tiles && r.thumb == -2 {
-                        r.thumb = -1;
-                        if let Some(tx) = TX.get() {
-                            let _ = tx.send((GEN.load(Relaxed), i, dir.join(&r.name), sc(view.icon_px())));
+            if view == ViewMode::Tiles {
+                let row = ST.with(|c| {
+                    let mut st = c.try_borrow_mut().ok()?;
+                    let State { dir, rows, himl, .. } = &mut *st;
+                    let r = rows.get_mut(i)?;
+                    if !r.hdr {
+                        if r.icon < 0 {
+                            r.icon = icon_of(&dir.join(&r.name), r.dir);
+                        }
+                        if !r.icon_asked && needs_custom_icon(&r.name, r.dir, r.attrs) {
+                            r.icon_asked = true;
+                            queue_custom_icon(i, dir.join(&r.name));
+                        }
+                        if r.thumb == -2 {
+                            r.thumb = -1;
+                            if let Some(tx) = TX.get() {
+                                let _ = tx.send((GEN.load(Relaxed), i, dir.join(&r.name), sc(view.icon_px())));
+                            }
                         }
                     }
-                }
-                Some((
-                    r.name.clone(), r.dir, r.size, r.time, r.created, r.accessed, r.attrs,
-                    r.dims, r.date_taken, r.icon, r.thumb, r.hdr, *himl, cols,
-                ))
-            });
-            let Some((name, is_dir, size, time, created, accessed, attrs, dims, date_taken, icon, thumb, hdr, normal_himl, cols)) = row else {
-                return CDRF_DODEFAULT as isize;
-            };
-            let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
-            SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
-
-            if view == ViewMode::Tiles {
+                    Some((r.name.clone(), r.dir, r.size, r.icon, r.thumb, *himl))
+                });
+                let Some((name, is_dir, size, icon, thumb, normal_himl)) = row else {
+                    return CDRF_DODEFAULT as isize;
+                };
+                let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+                SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
+                let cell = rc(r.left, r.top, r.right.max(r.left + sc(258)), r.bottom.max(r.top + sc(68)));
                 let b = CreateSolidBrush(listbg());
-                FillRect(dc, &r, b);
+                FillRect(dc, &cell, b);
                 DeleteObject(b);
                 let sel = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32 & (LVIS_SELECTED | LVIS_DROPHILITED) != 0;
                 let hot = ROWHOT.get() == i as isize;
                 let focus = GetFocus() == list;
-                let card_r = rc(r.left + sc(4), r.top + sc(4), r.right - sc(4), r.bottom - sc(4));
+                let card_r = rc(cell.left + sc(4), cell.top + sc(4), cell.left + sc(254), cell.top + sc(64));
                 let bg = match (sel, focus) {
                     (true, true) => mix(listbg(), pal().accent, if hot { 0.28 } else { 0.20 }),
                     (true, false) => mix(listbg(), pal().text, 0.11),
@@ -481,74 +726,19 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             }
 
             // Details view
-            let row_r = rc(0, r.top, cr.right, r.bottom);
-            let b = CreateSolidBrush(listbg());
-            FillRect(dc, &row_r, b);
-            DeleteObject(b);
-            let slide_x = ((1.0 - anim_e) * sc(16) as f32) as i32;
-            if hdr {
-                let x0 = r.left + slide_x;
-                if FONTS.get().0 == 0 { FONTS.set((font(14, 400, active_face()), font(13, 400, active_face()))); }
-                SetBkMode(dc, TRANSPARENT as i32);
-                let of = SelectObject(dc, FONTS.get().0 as HFONT);
-                text(dc, &name[1..], rc(x0 + sc(16), r.top + sc(8), cr.right, r.bottom), mix(listbg(), pal().accent, anim_e), DT_LEFT);
-                fill(dc, rc(sc(16), r.bottom - 1, cr.right - sc(16), r.bottom), pal().line, 0);
-                SelectObject(dc, of);
-                return CDRF_SKIPDEFAULT as isize;
+            LAST_DRAWN_ROW.set(LAST_DRAWN_ROW.get().max(i as isize));
+            let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+            SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
+            let sub = SCROLL_SUB.get().round() as i32;
+            if sub != 0 {
+                let hdr_bot = header_height(list);
+                let saved = SaveDC(dc);
+                IntersectClipRect(dc, 0, hdr_bot, cr.right, cr.bottom);
+                draw_details_row(dc, list, cr, i, r.left, r.top - sub, r.bottom - sub, anim_e, &cfg_now);
+                RestoreDC(dc, saved);
+            } else {
+                draw_details_row(dc, list, cr, i, r.left, r.top, r.bottom, anim_e, &cfg_now);
             }
-            let sel = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32 & (LVIS_SELECTED | LVIS_DROPHILITED) != 0;
-            let hot = ROWHOT.get() == i as isize;
-            let focus = GetFocus() == list;
-            let pill = rc(sc(6), r.top + sc(2), cr.right - sc(6), r.bottom - sc(2));
-            let bg = match (sel, focus) {
-                (true, true) => mix(listbg(), pal().accent, if hot { 0.26 } else { 0.20 }),
-                (true, false) => mix(listbg(), pal().text, 0.10),
-                _ if hot => mix(listbg(), pal().text, 0.055),
-                _ if cfg_now.zebra && i % 2 == 1 => mix(listbg(), pal().text, 0.028),
-                _ => listbg(),
-            };
-            if bg != listbg() {
-                if cfg_now.enhanced_hover && (sel || hot) {
-                    fill(dc, pill, mix(pal().line, pal().accent, if sel { 0.6 } else { 0.32 }), sc(10));
-                    fill(dc, rc(pill.left + 1, pill.top + 1, pill.right - 1, pill.bottom - 1), mix(listbg(), bg, anim_e), sc(9));
-                } else {
-                    fill(dc, pill, mix(listbg(), bg, anim_e), sc(10));
-                }
-            }
-            if sel {
-                fill(dc, rc(pill.left, pill.top + sc(8), pill.left + sc(3), pill.bottom - sc(8)), if focus { pal().accent } else { pal().dim }, sc(3));
-            }
-            let total_cols = 1 + cols.len();
-            let cw: Vec<i32> = (0..total_cols).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
-            let x: Vec<i32> = (0..total_cols).map(|k| r.left + slide_x + cw[..k].iter().sum::<i32>()).collect();
-            let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
-            let (mut iw, mut ih) = (0, 0);
-            ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
-            if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
-            if FONTS.get().0 == 0 { FONTS.set((font(14, 400, active_face()), font(13, 400, active_face()))); }
-            let (f_name, f_det) = FONTS.get();
-            SetBkMode(dc, TRANSPARENT as i32);
-            let of = SelectObject(dc, f_name as HFONT);
-            let p = Path::new(&name);
-            let shown = if p.is_absolute() { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
-            let c0_right = x.get(1).copied().unwrap_or(cr.right) - sc(8);
-            text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, c0_right, r.bottom), mix(listbg(), pal().text, anim_e), DT_LEFT);
-            SelectObject(dc, f_det as HFONT);
-            let dim = mix(listbg(), if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim }, anim_e);
-            for (idx, &col) in cols.iter().enumerate() {
-                let ci = idx + 1;
-                let (cell_txt, align) = col_cell_text(col, &name, is_dir, size, time, created, accessed, attrs, dims, date_taken);
-                if cell_txt.is_empty() { continue; }
-                let (left, right) = if align & DT_RIGHT != 0 {
-                    (x[ci], x[ci] + cw[ci] - sc(14))
-                } else {
-                    (x[ci] + sc(10), x[ci] + cw[ci] - sc(8))
-                };
-                if right > left {
-                    text(dc, &cell_txt, rc(left, r.top, right, r.bottom), dim, align);
-                }
-            }
-            SelectObject(dc, of);
             CDRF_SKIPDEFAULT as isize
         }
         _ => CDRF_DODEFAULT as isize,
@@ -578,11 +768,35 @@ unsafe fn redraw_row(list: HWND, i: isize) {
     if SendMessageW(list, LVM_GETITEMRECT, i as usize, &mut r as *mut _ as isize) != 0 {
         let mut cr: RECT = std::mem::zeroed();
         GetClientRect(list, &mut cr);
-        InvalidateRect(list, &rc(0, r.top, cr.right, r.bottom), 0);
+        let view = ST.with(|c| c.try_borrow().map_or(ViewMode::Details, |s| s.view));
+        let sub = if view == ViewMode::Details { SCROLL_SUB.get().round() as i32 } else { 0 };
+        InvalidateRect(list, &rc(0, r.top - sub, cr.right, r.bottom - sub), 0);
     }
 }
 
-/// List subclass: row hover tracking, column header custom drawing, header right-click, Ctrl+Scroll zoom, smooth scroll, and folder animation.
+unsafe fn scroll_bounds(h: HWND, bar: i32) -> (f32, f32) {
+    let mut si: SCROLLINFO = std::mem::zeroed();
+    si.cbSize = size_of::<SCROLLINFO>() as u32;
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    if GetScrollInfo(h, bar, &mut si) == 0 {
+        return (0.0, 0.0);
+    }
+    let max_pos = (si.nMax - (si.nPage as i32) + 1).max(0) as f32;
+    ((si.nPos as f32).clamp(0.0, max_pos), max_pos)
+}
+
+unsafe fn details_bounds(h: HWND) -> (f32, f32, isize) {
+    let rh = sc(row_h()).max(1) as f32;
+    let count = SendMessageW(h, LVM_GETITEMCOUNT, 0, 0).max(0) as i32;
+    let per_page = SendMessageW(h, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as i32;
+    let max_top = (count - per_page).max(0);
+    let max_pos = max_top as f32 * rh;
+    let cur_top = SendMessageW(h, LVM_GETTOPINDEX, 0, 0).clamp(0, max_top as isize);
+    let cur_pos = (cur_top as f32 * rh + SCROLL_SUB.get()).clamp(0.0, max_pos);
+    (cur_pos, max_pos, max_top as isize)
+}
+
+/// List subclass: row hover tracking, column header custom drawing, header right-click, Ctrl+Scroll zoom, 120fps spring smooth scroll, and folder animation.
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     if m == WM_MOUSEWHEEL {
         let keys = (wp & 0xFFFF) as u16;
@@ -595,45 +809,77 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         }
         if cfg::get().smooth_scroll && delta != 0 {
             let view = ST.with(|c| c.try_borrow().map_or(ViewMode::Details, |s| s.view));
-            let base = if view == ViewMode::Details { sc(row_h()) as f32 * 3.0 } else { sc(108) as f32 };
-            let step_px = -(delta as f32 / 120.0) * base;
-            SCROLL_REM.set(SCROLL_REM.get() + step_px);
-            SetTimer(h, 11, 16, None);
+            let now_inst = std::time::Instant::now();
+            let dir: i8 = if delta > 0 { -1 } else { 1 };
+            let ticks = (delta.abs() as f32 / 120.0).max(0.25);
+            if view == ViewMode::Details {
+                let rh = sc(row_h()).max(1) as f32;
+                let (cur_pos, max_pos, _) = details_bounds(h);
+                if max_pos > 0.0 {
+                    SMOOTH.with_borrow_mut(|s| s.impulse(cur_pos, max_pos, rh * 3.0 * ticks, dir, Some(rh), now_inst));
+                    SetTimer(h, 11, 8, None);
+                }
+            } else if view == ViewMode::List {
+                let (cur_pos, max_pos) = scroll_bounds(h, SB_HORZ as i32);
+                if max_pos > 0.0 {
+                    SMOOTH.with_borrow_mut(|s| s.impulse(cur_pos, max_pos, sc(160) as f32 * ticks, dir, None, now_inst));
+                    SetTimer(h, 11, 8, None);
+                }
+            } else {
+                let (cur_pos, max_pos) = scroll_bounds(h, SB_VERT as i32);
+                if max_pos > 0.0 {
+                    SMOOTH.with_borrow_mut(|s| s.impulse(cur_pos, max_pos, sc(120) as f32 * ticks, dir, None, now_inst));
+                    SetTimer(h, 11, 8, None);
+                }
+            }
             return 0;
         }
     } else if m == WM_TIMER && wp == 11 {
-        let rem = SCROLL_REM.get();
         let view = ST.with(|c| c.try_borrow().map_or(ViewMode::Details, |s| s.view));
-        if rem.abs() < 1.0 {
-            SCROLL_REM.set(0.0);
-            KillTimer(h, 11);
-            return 0;
-        }
+        let now_inst = std::time::Instant::now();
         if view == ViewMode::Details {
             let rh = sc(row_h()).max(1) as f32;
-            let n_rows = (rem.abs() / rh * 0.35).floor().max(1.0);
-            let used = n_rows * rh;
-            let sign = rem.signum();
-            let mut dy = (sign * used).round() as isize;
-            if rem.abs() < rh {
-                dy = (sign * rh).round() as isize;
-                SCROLL_REM.set(0.0);
-            } else {
-                SCROLL_REM.set(rem - sign * used);
+            let (_, max_pos, max_top) = details_bounds(h);
+            let (new_pos, active) = SMOOTH.with_borrow_mut(|s| {
+                let p = s.step(now_inst, max_pos);
+                (p, s.active)
+            });
+            let want_top = (new_pos / rh).floor().clamp(0.0, max_top as f32) as isize;
+            let cur_top = SendMessageW(h, LVM_GETTOPINDEX, 0, 0);
+            if want_top != cur_top {
+                SendMessageW(h, LVM_SCROLL, 0, (want_top - cur_top) * rh as isize);
             }
-            SendMessageW(h, LVM_SCROLL, 0, dy);
-        } else if view == ViewMode::List {
-            let dx = (rem * 0.32).round() as isize;
-            let dx = if dx == 0 { rem.signum() as isize } else { dx };
-            SCROLL_REM.set(rem - dx as f32);
-            SendMessageW(h, LVM_SCROLL, dx as usize, 0);
+            let sub = if active { (new_pos - want_top as f32 * rh).clamp(0.0, rh - 0.01) } else { 0.0 };
+            SCROLL_SUB.set(sub);
+            InvalidateRect(h, ptr::null(), 0);
+            if !active {
+                KillTimer(h, 11);
+            }
         } else {
-            let dy = (rem * 0.28).round() as isize;
-            let dy = if dy == 0 { rem.signum() as isize } else { dy };
-            SCROLL_REM.set(rem - dy as f32);
-            SendMessageW(h, LVM_SCROLL, 0, dy);
+            let bar = if view == ViewMode::List { SB_HORZ as i32 } else { SB_VERT as i32 };
+            let (_, max_pos) = scroll_bounds(h, bar);
+            let (step_i, active) = SMOOTH.with_borrow_mut(|s| {
+                let prev = s.pos;
+                let next = s.step(now_inst, max_pos);
+                let delta = next - prev + s.carry;
+                let step = delta.trunc() as isize;
+                s.carry = delta - step as f32;
+                (step, s.active)
+            });
+            if step_i != 0 {
+                if view == ViewMode::List {
+                    SendMessageW(h, LVM_SCROLL, step_i as usize, 0);
+                } else {
+                    SendMessageW(h, LVM_SCROLL, 0, step_i);
+                }
+            }
+            if !active {
+                KillTimer(h, 11);
+            }
         }
         return 0;
+    } else if matches!(m, WM_VSCROLL | WM_HSCROLL | WM_LBUTTONDOWN | WM_KEYDOWN) {
+        cancel_smooth_scroll(h);
     } else if m == WM_TIMER && wp == 12 {
         InvalidateRect(h, ptr::null(), 0);
         if FOLDER_ANIM_T0.get() == 0 {
@@ -648,7 +894,9 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         }
     } else if m == WM_MOUSEMOVE {
         let mut ht: LVHITTESTINFO = std::mem::zeroed();
-        ht.pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+        let view = ST.with(|c| c.try_borrow().map_or(ViewMode::Details, |s| s.view));
+        let sub_y = if view == ViewMode::Details { SCROLL_SUB.get().round() as i32 } else { 0 };
+        ht.pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 + sub_y };
         let i = SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
         let old = ROWHOT.replace(i);
         if old != i {
@@ -1262,6 +1510,7 @@ thread_local! {
     static NAVWND: Cell<isize> = const { Cell::new(0) };
     static NAVHOT: Cell<i32> = const { Cell::new(-1) };
     static NAV_SCROLL: Cell<i32> = const { Cell::new(0) };
+    static NAV_SMOOTH: RefCell<SmoothScroll> = RefCell::new(SmoothScroll::default());
 }
 
 /// Folders the user pinned to Quick access: `%APPDATA%\WinRust\rust-explorer-pins.txt`, one path per line.
@@ -1550,9 +1799,35 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(h, &mut cr);
             let max_s = (nav_total_h() - cr.bottom.max(0)).max(0);
-            let next = (NAV_SCROLL.get() - (delta as f32 / 120.0 * sc(NAV_ROW * 2) as f32) as i32).clamp(0, max_s);
+            if cfg::get().smooth_scroll && delta != 0 && max_s > 0 {
+                let dir: i8 = if delta > 0 { -1 } else { 1 };
+                let ticks = (delta.abs() as f32 / 120.0).max(0.25);
+                NAV_SMOOTH.with_borrow_mut(|s| {
+                    s.impulse(NAV_SCROLL.get() as f32, max_s as f32, sc(NAV_ROW * 2) as f32 * ticks, dir, None, std::time::Instant::now());
+                });
+                SetTimer(h, 13, 8, None);
+            } else {
+                NAV_SMOOTH.with_borrow_mut(|s| s.reset());
+                KillTimer(h, 13);
+                let next = (NAV_SCROLL.get() - (delta as f32 / 120.0 * sc(NAV_ROW * 2) as f32) as i32).clamp(0, max_s);
+                if NAV_SCROLL.replace(next) != next {
+                    InvalidateRect(h, ptr::null(), 0);
+                }
+            }
+        }
+        WM_TIMER if wp == 13 => {
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            let max_s = (nav_total_h() - cr.bottom.max(0)).max(0);
+            let (next, active) = NAV_SMOOTH.with_borrow_mut(|s| {
+                let p = s.step(std::time::Instant::now(), max_s as f32);
+                (p.round() as i32, s.active)
+            });
             if NAV_SCROLL.replace(next) != next {
                 InvalidateRect(h, ptr::null(), 0);
+            }
+            if !active {
+                KillTimer(h, 13);
             }
         }
         WM_MOUSEMOVE => {
@@ -1594,5 +1869,38 @@ mod tests {
         let (merged, added) = merge_pins(&existing, &incoming, &builtin);
         assert_eq!(added, 1);
         assert_eq!(merged, vec![PathBuf::from(r"D:\Projects"), PathBuf::from(r"E:\Media\"), PathBuf::from(r"D:\ISO")]);
+    }
+
+    #[test]
+    fn smooth_scroll_spring_eases_accelerates_and_settles_without_overshoot() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut s = SmoothScroll::default();
+        s.impulse(0.0, 2000.0, 108.0, 1, Some(36.0), t0);
+        assert_eq!(s.target, 108.0);
+        // First 8ms frame eases in (no abrupt teleport); peaks slightly later, never overshoots target
+        let p1 = s.step(t0 + Duration::from_millis(8), 2000.0);
+        let p2 = s.step(t0 + Duration::from_millis(16), 2000.0);
+        assert!(p1 > 0.0 && p1 < 15.0, "first step={p1}");
+        assert!(p2 - p1 > p1, "eases in smoothly: d1={p1}, d2={}", p2 - p1);
+        // Rapid consecutive wheel spins ramp acceleration up to 3x
+        s.impulse(s.pos, 2000.0, 108.0, 1, Some(36.0), t0 + Duration::from_millis(30));
+        assert!(s.accel > 1.2);
+        s.impulse(s.pos, 2000.0, 108.0, 1, Some(36.0), t0 + Duration::from_millis(60));
+        s.impulse(s.pos, 2000.0, 108.0, 1, Some(36.0), t0 + Duration::from_millis(90));
+        s.impulse(s.pos, 2000.0, 108.0, 1, Some(36.0), t0 + Duration::from_millis(120));
+        assert!(s.accel <= 3.0);
+        // Settle cleanly onto target with zero overshoot
+        let target = s.target;
+        let mut cur_t = t0 + Duration::from_millis(120);
+        while s.active {
+            cur_t += Duration::from_millis(8);
+            let p = s.step(cur_t, 2000.0);
+            assert!(p <= target + 0.05, "overshoot: p={p} > target={target}");
+        }
+        assert_eq!(s.pos, target);
+        // Reversing direction resets acceleration cleanly
+        s.impulse(s.pos, 2000.0, 108.0, -1, Some(36.0), cur_t + Duration::from_millis(20));
+        assert_eq!(s.accel, 1.0);
     }
 }

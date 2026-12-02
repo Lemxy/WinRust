@@ -1256,16 +1256,6 @@ fn tab_close_at(h: HWND, i: usize) {
     }
 }
 
-#[repr(C)]
-struct LvTileViewInfo {
-    cb_size: u32,
-    dw_mask: u32,
-    dw_flags: u32,
-    size_tile: SIZE,
-    c_lines: i32,
-    rc_label_margin: RECT,
-}
-
 fn rebuild_columns(list: HWND, cols: &[cfg::Col]) {
     let hdr = put(list, LVM_GETHEADER, 0, 0) as HWND;
     let existing = if hdr.is_null() { 0 } else { put(hdr, 0x1200, 0, 0) as i32 }; // HDM_GETITEMCOUNT
@@ -1287,6 +1277,7 @@ fn set_view(h: HWND, mode: cfg::ViewMode) {
         st.view = mode;
         (st.list, st.tab, prev)
     });
+    ui::cancel_smooth_scroll(list);
     THUMBS.store(mode != cfg::ViewMode::Details, Relaxed);
     unsafe {
         if mode.uses_thumbs() {
@@ -1298,15 +1289,7 @@ fn set_view(h: HWND, mode: cfg::ViewMode) {
                 if old != 0 { ImageList_Destroy(old as _); }
             }
             if mode == cfg::ViewMode::Tiles {
-                let tvi = LvTileViewInfo {
-                    cb_size: size_of::<LvTileViewInfo>() as u32,
-                    dw_mask: 0x0000_0001 | 0x0000_0002, // LVTVIM_TILESIZE | LVTVIM_COLUMNS
-                    dw_flags: 0x0000_0003,              // LVTVIF_FIXEDSIZE
-                    size_tile: SIZE { cx: ui::sc(250), cy: ui::sc(64) },
-                    c_lines: 1,
-                    rc_label_margin: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-                };
-                put(list, 0x10AE, 0, &tvi as *const _ as isize); // LVM_SETTILEVIEWINFO
+                put(list, LVM_SETICONSPACING, 0, ((ui::sc(68) as isize) << 16) | ui::sc(258) as isize);
             } else {
                 put(list, LVM_SETICONSPACING, 0, (((px + ui::sc(44)) as isize) << 16) | (px + ui::sc(28)) as isize);
             }
@@ -1315,8 +1298,7 @@ fn set_view(h: HWND, mode: cfg::ViewMode) {
         let lv_view = match mode {
             cfg::ViewMode::Details => LV_VIEW_DETAILS,
             cfg::ViewMode::List => 3, // LV_VIEW_LIST
-            cfg::ViewMode::Tiles => 4, // LV_VIEW_TILE
-            _ => LV_VIEW_ICON,
+            _ => LV_VIEW_ICON,        // Tiles + icon sizes use LV_VIEW_ICON for native 1px smooth scrolling
         };
         put(list, LVM_SETVIEW, lv_view as usize, 0);
         if mode == cfg::ViewMode::Details {
@@ -2455,7 +2437,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     let px = ui::sc(init_cfg.view.icon_px()).max(16);
                     let himl = ImageList_Create(px, px, ILC_COLOR32, 64, 64);
                     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
-                    put(list, LVM_SETICONSPACING, 0, (((px + ui::sc(44)) as isize) << 16) | (px + ui::sc(28)) as isize);
+                    if init_cfg.view == cfg::ViewMode::Tiles {
+                        put(list, LVM_SETICONSPACING, 0, ((ui::sc(68) as isize) << 16) | ui::sc(258) as isize);
+                    } else {
+                        put(list, LVM_SETICONSPACING, 0, (((px + ui::sc(44)) as isize) << 16) | (px + ui::sc(28)) as isize);
+                    }
                     let _ = TX.set(sh::start_thumbs(h as isize));
                     THUMBS.store(init_cfg.view != cfg::ViewMode::Details, Relaxed);
                     ST.with_borrow_mut(|st| {
@@ -2468,18 +2454,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     if init_cfg.view != cfg::ViewMode::Details {
                         let lv_view = match init_cfg.view {
                             cfg::ViewMode::List => 3usize,
-                            cfg::ViewMode::Tiles => {
-                                let tvi = LvTileViewInfo {
-                                    cb_size: size_of::<LvTileViewInfo>() as u32,
-                                    dw_mask: 0x0000_0001 | 0x0000_0002,
-                                    dw_flags: 0x0000_0003,
-                                    size_tile: SIZE { cx: ui::sc(250), cy: ui::sc(64) },
-                                    c_lines: 1,
-                                    rc_label_margin: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-                                };
-                                put(list, 0x10AE, 0, &tvi as *const _ as isize);
-                                4
-                            }
                             _ => LV_VIEW_ICON as usize,
                         };
                         put(list, LVM_SETVIEW, lv_view, 0);
