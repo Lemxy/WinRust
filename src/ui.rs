@@ -131,7 +131,6 @@ pub(crate) const ID_ROLLBACK: usize = 1;
 pub(crate) const ID_OK: usize = 2;
 pub(crate) const ID_CANCEL: usize = 3;
 pub(crate) const ID_SWITCH: usize = 4;
-pub(crate) const ID_GEAR: usize = 5;
 pub(crate) const ID_LANG: usize = 6;
 pub(crate) const ID_SHELL: usize = 7; // settings panel: replace Explorer with rust-explorer
 pub(crate) const ID_ALL: usize = 8; // "select all / none" on the custom page
@@ -140,7 +139,9 @@ const ID_BACK: usize = 10;
 const ID_EXPRESS: usize = 11; // the two choice cards of the first page
 const ID_CUSTOM: usize = 12;
 const ID_TRY: usize = 13; // "try without installing" on the first page, nothing installed yet
+pub(crate) const ID_IMPORT_PINS: usize = 14; // import Windows Quick Access pins for rust-explorer
 pub(crate) const ID_CHECK: usize = 100; // + plugin index: the whole row toggles it
+pub(crate) const ID_GEAR_BASE: usize = 200; // + plugin index: settings gear button on that row
 pub(crate) const STARTING: usize = usize::MAX - 1; // JOB before apply() picks its first step
 
 pub(crate) const HEAD: u32 = rgb(16, 16, 16); // header and title bar
@@ -232,11 +233,22 @@ pub(crate) fn row_box(k: usize, _w: f32) -> Box4 {
 const NAME_X: f32 = X0 + 54.0; // the name column of a row
 const DESC_X: f32 = X0 + 232.0; // the short description column
 
-/// Settings gear after the name of the plugin that has settings (topbar): (plugin index, box).
-pub(crate) fn gear_box(w: f32) -> Option<(usize, Box4)> {
-    let (k, i) = ready().enumerate().find(|&(_, i)| PLUGINS[i].settings)?;
-    let r = row_box(k, w);
-    Some((i, [DESC_X - 30.0, r[1] + 5.0, DESC_X - 6.0, r[3] - 5.0]))
+/// Settings gear after the name of every plugin that has settings: `(plugin index, box)`.
+pub(crate) fn gear_boxes(w: f32) -> Vec<(usize, Box4)> {
+    ready()
+        .enumerate()
+        .filter(|&(_, i)| PLUGINS[i].settings)
+        .map(|(k, i)| {
+            let r = row_box(k, w);
+            (i, [DESC_X - 30.0, r[1] + 5.0, DESC_X - 6.0, r[3] - 5.0])
+        })
+        .collect()
+}
+
+/// Optional Quick Access import checkbox inside the confirmation dialog when installing/updating rust-explorer.
+pub(crate) fn dialog_import_pins_box(w: f32) -> Box4 {
+    let (d, cancel, _) = dialog_boxes(w);
+    [d[0] + 24.0, cancel[1] - 34.0, d[2] - 24.0, cancel[1] - 10.0]
 }
 
 /// "Select all / none" at the right end of the components caption.
@@ -519,7 +531,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                 ui.text(t!("Только по вашему выбору", "Only when you choose", ja: "選択したときのみ", pt: "Somente quando você escolher", zh: "仅在手动选择时", es: "Solo si usted lo elige"), [X0, EXTRA_SEC_Y, X1, EXTRA_SEC_Y + 22.0], 12.0, 400, lerp(DIM, BG, 0.3), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
             }
             let (to_rm, to_add) = diff();
-            let gear = gear_box(w);
+            let gears = gear_boxes(w);
             for (k, i) in rows().enumerate() {
                 let p = &PLUGINS[i];
                 let r = row_box(k, w);
@@ -531,8 +543,8 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                 check(&ui, [X0 + 8.0, mid - 9.0, X0 + 26.0, mid + 9.0], SELECTED[i].load(Relaxed), locked(i));
                 ui.text_in(p.glyph, [X0 + 32.0, mid - 10.0, X0 + 50.0, mid + 10.0], 14.0, 400, tile_color(p.name), DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
                 ui.text(p.name, [NAME_X, r[1], DESC_X - 34.0, r[3]], 13.5, 600, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-                if let Some((_, gb)) = gear.filter(|&(gi, _)| gi == i) {
-                    ui.text_in("\u{E713}", gb, 14.0, 400, if hot(ID_GEAR) { TEXT } else { DIM }, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
+                if let Some(&(_, gb)) = gears.iter().find(|&&(gi, _)| gi == i) {
+                    ui.text_in("\u{E713}", gb, 14.0, 400, if hot(ID_GEAR_BASE + i) { TEXT } else { DIM }, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
                 }
                 let installed = INSTALLED[i].load(Relaxed);
                 let status = if to_rm.contains(&i) {
@@ -555,7 +567,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                 ui.text(short, [DESC_X, r[1], right, r[3]], 12.0, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             }
             // the hovered component's full description, else the status line
-            match hover.filter(|&h| h >= ID_CHECK).map(|h| h - ID_CHECK) {
+            match hover.filter(|&h| (ID_CHECK..ID_GEAR_BASE).contains(&h)).map(|h| h - ID_CHECK) {
                 Some(i) => ui.text(PLUGINS[i].desc.get(), [X0, NOTE_Y, X1, FOOT_Y - 8.0], 12.0, 400, DIM, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS),
                 None => note(&ui, t!("Наведите на компонент, чтобы прочитать, что он меняет.", "Point at a component to read what it changes.", ja: "コンポーネントにポインターを合わせると、何が変わるかが表示されます。", pt: "Aponte para um componente para ler o que ele altera.", zh: "将指针移到组件上，即可查看它会更改什么。", es: "Señale un componente para leer qué cambia.")),
             }
@@ -661,38 +673,83 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
     }
 
     // confirmation dialog over the dimmed window
-    let dialog = DIALOG.with_borrow(|d| d.as_ref().map(|d| (d.title.clone(), d.text.clone(), d.ok.clone(), d.danger)));
-    if let Some((title, text, ok_label, danger)) = dialog {
+    let dialog = DIALOG.with_borrow(|d| d.as_ref().map(|d| (d.title.clone(), d.text.clone(), d.ok.clone(), d.danger, d.import_pins_option)));
+    if let Some((title, text, ok_label, danger, import_pins_opt)) = dialog {
         ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
         let (d, cancel, okb) = dialog_boxes(w);
         ui.round(d, 4.0, PANEL, BORDER);
         ui.shape([d[0], d[1], d[2], d[1] + 3.0], 0.0, argb(if danger { BAD } else { ACCENT }, 255));
         ui.text(&title, [d[0] + 24.0, d[1] + 22.0, d[2] - 24.0, d[1] + 50.0], 16.0, 600, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        ui.text(&text, [d[0] + 24.0, d[1] + 60.0, d[2] - 24.0, cancel[1] - 14.0], 12.5, 400, DIM, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+        let text_bottom = if import_pins_opt { cancel[1] - 42.0 } else { cancel[1] - 14.0 };
+        ui.text(&text, [d[0] + 24.0, d[1] + 60.0, d[2] - 24.0, text_bottom], 12.5, 400, DIM, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+        if import_pins_opt {
+            let ib = dialog_import_pins_box(w);
+            let cy = (ib[1] + ib[3]) / 2.0;
+            check(&ui, [ib[0], cy - 9.0, ib[0] + 18.0, cy + 9.0], IMPORT_PINS.load(Relaxed), false);
+            ui.text(
+                t!(
+                    "Импортировать закреплённые папки из быстрого доступа Windows",
+                    "Import pinned folders from Windows Quick Access",
+                    ja: "Windows クイック アクセスからピン留めフォルダーをインポート",
+                    pt: "Importar pastas fixadas do Acesso rápido do Windows",
+                    zh: "从 Windows 快速访问导入已固定的文件夹",
+                    es: "Importar carpetas ancladas del Acceso rápido de Windows"
+                ),
+                [ib[0] + 26.0, ib[1], ib[2], ib[3]],
+                12.5,
+                500,
+                if hot(ID_IMPORT_PINS) { TEXT } else { DIM },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
         button(&ui, cancel, t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消", es: "Cancelar"), 1, hot(ID_CANCEL));
         button(&ui, okb, &ok_label, if danger { 2 } else { 0 }, hot(ID_OK));
     }
 
-    // settings panel of a plugin (topbar: OneDrive switch, which shell)
+    // settings panel of a plugin (topbar or rust-explorer)
     if let Some(i) = SETTINGS.get() {
         ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
         let (d, _, closeb) = dialog_boxes(w);
         ui.round(d, 4.0, PANEL, BORDER);
         ui.shape([d[0], d[1], d[2], d[1] + 3.0], 0.0, argb(ACCENT, 255));
         ui.text(&tf!("Настройки {}", "{} settings", ja: "{} の設定", pt: "Configurações de {}", zh: "{} 设置", es: "Ajustes de {}", PLUGINS[i].name), [d[0] + 24.0, d[1] + 22.0, d[2] - 24.0, d[1] + 50.0], 16.0, 600, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let group = [d[0] + 24.0, d[1] + 72.0, d[2] - 24.0, d[1] + 72.0 + 128.0];
         let inner = rgb(56, 56, 56);
-        ui.round(group, 3.0, inner, inner);
-        ui.shape([group[0] + 16.0, group[1] + 64.0, group[2], group[1] + 64.0 + hair], 0.0, argb(rgb(72, 72, 74), 255));
-        let rows = [
-            (t!("Скрыть значок OneDrive", "Hide the OneDrive icon", ja: "OneDrive アイコンを隠す", pt: "Ocultar o ícone do OneDrive", zh: "隐藏 OneDrive 图标", es: "Ocultar el icono de OneDrive"), t!("Синхронизация продолжает работать", "Sync keeps working", ja: "同期は引き続き動作します", pt: "A sincronização continua funcionando", zh: "同步功能仍可正常使用", es: "La sincronización sigue funcionando"), od_hidden(), switch_box(w)),
-            (t!("Заменить Проводник", "Replace Explorer", ja: "エクスプローラーを置き換える", pt: "Substituir o Explorer", zh: "替换资源管理器", es: "Reemplazar Explorer"), t!("Оболочкой становится rust-explorer", "rust-explorer becomes the shell", ja: "rust-explorer がシェルになります", pt: "O rust-explorer passa a ser o shell", zh: "rust-explorer 将成为外壳", es: "rust-explorer pasa a ser el shell"), explorer_idx().is_some_and(|e| SELECTED[e].load(Relaxed)), shell_switch_box(w)),
-        ];
-        for (k, (name, note, on, sw)) in rows.into_iter().enumerate() {
-            let t = group[1] + k as f32 * 64.0;
-            ui.text(name, [group[0] + 16.0, t + 12.0, sw[0] - 12.0, t + 32.0], 14.0, 500, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            ui.text(note, [group[0] + 16.0, t + 32.0, sw[0] - 12.0, t + 52.0], 12.0, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            switch(&ui, sw, on, false);
+        if PLUGINS[i].name == RUST_EXPLORER {
+            let group = [d[0] + 24.0, d[1] + 72.0, d[2] - 24.0, d[1] + 72.0 + 64.0];
+            ui.round(group, 3.0, inner, inner);
+            let sw = switch_box(w);
+            let t = group[1];
+            ui.text(
+                t!("Импортировать быстрый доступ Windows", "Import Windows Quick Access pins", ja: "Windows クイック アクセスをインポート", pt: "Importar Acesso rápido do Windows", zh: "导入 Windows 快速访问固定项", es: "Importar Acceso rápido de Windows"),
+                [group[0] + 16.0, t + 12.0, sw[0] - 12.0, t + 32.0],
+                14.0,
+                500,
+                TEXT,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+            );
+            ui.text(
+                t!("Копирует закреплённые папки Проводника в rust-explorer при установке", "Copies your pinned Windows Explorer folders into rust-explorer on install", ja: "インストール時にエクスプローラーのピン留めフォルダーをコピーします", pt: "Copia suas pastas fixadas do Explorer para o rust-explorer ao instalar", zh: "安装时将资源管理器中固定的文件夹复制到 rust-explorer", es: "Copia tus carpetas ancladas de Explorer en rust-explorer al instalar"),
+                [group[0] + 16.0, t + 32.0, sw[0] - 12.0, t + 52.0],
+                12.0,
+                400,
+                DIM,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+            switch(&ui, sw, IMPORT_PINS.load(Relaxed), false);
+        } else {
+            let group = [d[0] + 24.0, d[1] + 72.0, d[2] - 24.0, d[1] + 72.0 + 128.0];
+            ui.round(group, 3.0, inner, inner);
+            ui.shape([group[0] + 16.0, group[1] + 64.0, group[2], group[1] + 64.0 + hair], 0.0, argb(rgb(72, 72, 74), 255));
+            let rows = [
+                (t!("Скрыть значок OneDrive", "Hide the OneDrive icon", ja: "OneDrive アイコンを隠す", pt: "Ocultar o ícone do OneDrive", zh: "隐藏 OneDrive 图标", es: "Ocultar el icono de OneDrive"), t!("Синхронизация продолжает работать", "Sync keeps working", ja: "同期は引き続き動作します", pt: "A sincronização continua funcionando", zh: "同步功能仍可正常使用", es: "La sincronización sigue funcionando"), od_hidden(), switch_box(w)),
+                (t!("Заменить Проводник", "Replace Explorer", ja: "エクスプローラーを置き換える", pt: "Substituir o Explorer", zh: "替换资源管理器", es: "Reemplazar Explorer"), t!("Оболочкой становится rust-explorer", "rust-explorer becomes the shell", ja: "rust-explorer がシェルになります", pt: "O rust-explorer passa a ser o shell", zh: "rust-explorer 将成为外壳", es: "rust-explorer pasa a ser el shell"), explorer_idx().is_some_and(|e| SELECTED[e].load(Relaxed)), shell_switch_box(w)),
+            ];
+            for (k, (name, note, on, sw)) in rows.into_iter().enumerate() {
+                let t = group[1] + k as f32 * 64.0;
+                ui.text(name, [group[0] + 16.0, t + 12.0, sw[0] - 12.0, t + 32.0], 14.0, 500, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                ui.text(note, [group[0] + 16.0, t + 32.0, sw[0] - 12.0, t + 52.0], 12.0, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                switch(&ui, sw, on, false);
+            }
         }
         button(&ui, closeb, t!("Готово", "Done", ja: "完了", pt: "Concluído", zh: "完成", es: "Listo"), 0, hot(ID_CANCEL));
     }
@@ -718,6 +775,7 @@ pub(crate) struct Dialog {
     text: String,
     ok: String,
     danger: bool,
+    import_pins_option: bool,
     act: Act,
 }
 thread_local! { pub(crate) static DIALOG: std::cell::RefCell<Option<Dialog>> = const { std::cell::RefCell::new(None) }; }
@@ -730,12 +788,18 @@ pub(crate) unsafe fn hit(hwnd: HWND, lp: isize) -> Option<usize> {
     GetClientRect(hwnd, &mut rc);
     let w = rc.right as f32 / s;
     let inside = |b: Box4| x >= b[0] * s && x <= b[2] * s && y >= b[1] * s && y <= b[3] * s;
-    if SETTINGS.get().is_some() {
+    if let Some(si) = SETTINGS.get() {
         let (_, _, closeb) = dialog_boxes(w);
+        if PLUGINS[si].name == RUST_EXPLORER {
+            return if inside(switch_box(w)) { Some(ID_IMPORT_PINS) } else if inside(closeb) { Some(ID_CANCEL) } else { None };
+        }
         return if inside(switch_box(w)) { Some(ID_SWITCH) } else if inside(shell_switch_box(w)) { Some(ID_SHELL) } else if inside(closeb) { Some(ID_CANCEL) } else { None };
     }
-    if DIALOG.with_borrow(|d| d.is_some()) {
+    if let Some(import_pins_opt) = DIALOG.with_borrow(|d| d.as_ref().map(|d| d.import_pins_option)) {
         let (_, cancel, ok) = dialog_boxes(w);
+        if import_pins_opt && inside(dialog_import_pins_box(w)) {
+            return Some(ID_IMPORT_PINS);
+        }
         return if inside(ok) { Some(ID_OK) } else if inside(cancel) { Some(ID_CANCEL) } else { None };
     }
     if BUSY.load(Relaxed) {
@@ -765,8 +829,8 @@ pub(crate) unsafe fn hit(hwnd: HWND, lp: isize) -> Option<usize> {
             inside(primary_box()).then_some(ID_MAIN)
         }
         1 => {
-            if gear_box(w).is_some_and(|(_, b)| inside(b)) {
-                return Some(ID_GEAR);
+            if let Some((gi, _)) = gear_boxes(w).into_iter().find(|&(_, b)| inside(b)) {
+                return Some(ID_GEAR_BASE + gi);
             }
             if inside(all_box(w)) {
                 return Some(ID_ALL);
@@ -908,10 +972,17 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
                     PLUGINS.iter().position(|p| p.name == other).inspect(|&o| SELECTED[o].store(v, Relaxed));
                 }
             }
+        } else if id == ID_IMPORT_PINS {
+            IMPORT_PINS.fetch_xor(true, Relaxed);
         } else if id == ID_CANCEL {
             SETTINGS.set(None);
         }
         HOVER.set(None);
+        InvalidateRect(hwnd, null(), 0);
+        return;
+    }
+    if id == ID_IMPORT_PINS && DIALOG.with_borrow(|d| d.as_ref().is_some_and(|d| d.import_pins_option)) {
+        IMPORT_PINS.fetch_xor(true, Relaxed);
         InvalidateRect(hwnd, null(), 0);
         return;
     }
@@ -963,6 +1034,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             text: t!("Все компоненты будут удалены. Вернутся поиск Windows, стандартный диспетчер задач, панель задач и обычный Проводник.", "All components will be removed. Windows Search, the stock Task Manager, the taskbar and regular Explorer come back.", ja: "すべてのコンポーネントが削除されます。Windows 検索、標準のタスク マネージャー、タスクバー、通常のエクスプローラーが元に戻ります。", pt: "Todos os componentes serão removidos. A Pesquisa do Windows, o Gerenciador de Tarefas padrão, a barra de tarefas e o Explorer comum voltam.", zh: "所有组件都将被移除。Windows 搜索、系统自带的任务管理器、任务栏和常规资源管理器都会恢复。", es: "Se eliminarán todos los componentes. Volverán la Búsqueda de Windows, el Administrador de tareas, la barra de tareas y Explorer.").into(),
             ok: t!("Удалить всё", "Remove all", ja: "すべて削除", pt: "Remover tudo", zh: "全部移除", es: "Eliminar todo").into(),
             danger: true,
+            import_pins_option: false,
             act: Act::Rollback,
         }),
         (1, ID_BACK) => {
@@ -970,17 +1042,20 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             HOVER.set(None);
             repaint();
         }
-        (1, ID_GEAR) => {
-            SETTINGS.set(PLUGINS.iter().position(|p| p.settings));
-            HOVER.set(None);
-            repaint();
+        (1, i) if (ID_GEAR_BASE..ID_GEAR_BASE + PLUGINS.len()).contains(&i) => {
+            let p = i - ID_GEAR_BASE;
+            if PLUGINS[p].settings {
+                SETTINGS.set(Some(p));
+                HOVER.set(None);
+                repaint();
+            }
         }
         (1, ID_ALL) => {
             let on = chosen().filter(|&i| PLUGINS[i].bulk).count() < N_READY;
             ready().for_each(|i| SELECTED[i].store(on, Relaxed));
             repaint();
         }
-        (1, i) if i >= ID_CHECK => {
+        (1, i) if (ID_CHECK..ID_CHECK + PLUGINS.len()).contains(&i) => {
             let i = i - ID_CHECK;
             if !locked(i) {
                 let on = !SELECTED[i].fetch_xor(true, Relaxed);
@@ -995,6 +1070,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             text: t!("Установленные компоненты будут переустановлены из этой версии установщика. Настройки сохранятся.", "The installed components will be reinstalled from this version of the installer. Settings are kept.", ja: "インストール済みのコンポーネントを、このバージョンのインストーラーから再インストールします。設定は保持されます。", pt: "Os componentes instalados serão reinstalados a partir desta versão do instalador. As configurações são mantidas.", zh: "已安装的组件将用此版本的安装程序重新安装。设置会被保留。", es: "Los componentes instalados se reinstalarán desde esta versión del instalador. Se conservarán los ajustes.").into(),
             ok: t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar").into(),
             danger: false,
+            import_pins_option: explorer_idx().is_some_and(|e| INSTALLED[e].load(Relaxed)),
             act: Act::InstallAll,
         }),
         (1, ID_MAIN) => {
@@ -1017,6 +1093,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
                 text.push_str(t!("\n\nТочка восстановления создаётся, если включена защита системы.", "\n\nA restore point is made if System Protection is on.", ja: "\n\nシステムの保護が有効なら復元ポイントを作成します。", pt: "\n\nUm ponto de restauração é criado se a Proteção do Sistema estiver ativa.", zh: "\n\n如果已开启系统保护，安装前会创建还原点。", es: "\n\nSe creará un punto de restauración si la Protección del sistema está activa."));
             }
             let purge = add.iter().any(|&i| PLUGINS[i].name == "purge");
+            let import_pins_option = add.iter().any(|&i| PLUGINS[i].name == RUST_EXPLORER);
             let (title, ok, danger) = if purge {
                 (t!("Удалить приложения навсегда?", "Remove apps for good?", ja: "アプリを完全に削除しますか?", pt: "Remover os apps de vez?", zh: "永久删除应用？", es: "¿Eliminar aplicaciones permanentemente?"), t!("Удалить навсегда", "Remove for good", ja: "完全に削除", pt: "Remover de vez", zh: "永久删除", es: "Eliminar para siempre"), true)
             } else if add.is_empty() {
@@ -1026,7 +1103,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             } else {
                 (t!("Применить изменения?", "Apply the changes?", ja: "変更を適用しますか?", pt: "Aplicar as alterações?", zh: "应用更改？", es: "¿Aplicar cambios?"), t!("Применить", "Apply", ja: "適用", pt: "Aplicar", zh: "应用", es: "Aplicar"), false)
             };
-            ask(hwnd, Dialog { title: title.into(), text, ok: ok.into(), danger, act: Act::InstallAll });
+            ask(hwnd, Dialog { title: title.into(), text, ok: ok.into(), danger, import_pins_option, act: Act::InstallAll });
         }
         (3, ID_BACK) => {
             reset_selection();
@@ -1293,5 +1370,18 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_page_exposes_gears_for_topbar_and_rust_explorer() {
+        let gears = gear_boxes(WIN_W);
+        let names: Vec<&str> = gears.iter().map(|&(i, _)| PLUGINS[i].name).collect();
+        assert!(names.contains(&"topbar"));
+        assert!(names.contains(&RUST_EXPLORER));
+    }
 }
 

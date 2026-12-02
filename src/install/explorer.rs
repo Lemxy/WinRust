@@ -377,6 +377,18 @@ pub(crate) fn rx_install() -> Result<(), String> {
         let (fm, sh) = (rx_dir().join("rust-explorer.exe"), rx_dir().join("rs-shell.exe"));
         put(&d.join("rust-explorer.exe"), &fm)?;
         put(&d.join("rs-shell.exe"), &sh)?;
+        if crate::IMPORT_PINS.load(Relaxed)
+            && !winrust_common::launch::program_args(&fm.to_string_lossy(), "--import-pins")
+        {
+            WARN.lock().unwrap().push(t!(
+                "не удалось импортировать закреплённые папки из быстрого доступа Windows",
+                "could not import pinned folders from Windows Quick Access",
+                ja: "Windows のクイック アクセスからピン留めフォルダーをインポートできませんでした",
+                pt: "não foi possível importar as pastas fixadas do Acesso rápido do Windows",
+                zh: "无法从 Windows 快速访问导入已固定的文件夹",
+                es: "no se pudieron importar las carpetas ancladas del Acceso rápido de Windows"
+            ).into());
+        }
         // folders and drives opened by other programs, the desktop, Win+R: rust-explorer. DelegateExecute is emptied on purpose:
         // while it is set, Windows ignores the command and uses Explorer's built-in handler.
         // Another file manager's verbs (Directory Opus, Total Commander) are exported first, once, and imported back on uninstall.

@@ -175,7 +175,7 @@ const RED: u32 = 0x0055_48E8; // Windows' red (#E84855) as COLORREF
 
 fn fonts() -> [HFONT; 4] {
     if FONTS.get()[0] == 0 {
-        FONTS.set([ui::font(22, 600, ui::ui_face()), ui::font(14, 500, ui::ui_face()), ui::font(13, 400, ui::ui_face()), ui::font(14, 400, winrust_common::style::icon_face())]);
+        FONTS.set([ui::font(22, 600, ui::active_face()), ui::font(14, 500, ui::active_face()), ui::font(13, 400, ui::active_face()), ui::font(14, 400, winrust_common::style::icon_face())]);
     }
     FONTS.get().map(|f| f as HFONT)
 }
@@ -449,7 +449,10 @@ unsafe fn apply(h: HWND) {
 
 /// The search box: borderless, in the window's font and colours, with a hint while empty.
 unsafe fn style_edit(edit: HWND) {
-    SendMessageW(edit, WM_SETFONT, ui::font(14, 400, ui::ui_face()) as usize, 1);
+    let old_font = SendMessageW(edit, WM_GETFONT, 0, 0);
+    let nf = ui::font(14, 400, ui::active_face());
+    SendMessageW(edit, WM_SETFONT, nf as usize, 1);
+    if old_font != 0 && old_font != nf { DeleteObject(old_font as _); }
     let hint = w(t!("Поиск в корзине", "Search the Recycle Bin", ja: "ごみ箱を検索", pt: "Pesquisar na Lixeira", zh: "搜索回收站", es: "Buscar en la Papelera"));
     SendMessageW(edit, 0x1501, 1, hint.as_ptr() as isize); // EM_SETCUEBANNER, shown while focused too
     let old = EDIT_BRUSH.replace(0);

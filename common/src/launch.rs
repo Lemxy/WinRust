@@ -59,7 +59,7 @@ pub fn program(target: &str) -> bool {
         return false;
     }
     if matches!(ext_of(target).as_str(), "exe" | "com" | "scr") {
-        if elevated() && as_session_user(&format!("\"{target}\"")) {
+        if elevated() && as_session_user(&format!("\"{target}\""), 0) {
             return true;
         }
         if Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
@@ -67,6 +67,25 @@ pub fn program(target: &str) -> bool {
         }
     }
     shell_execute(target)
+}
+
+/// Runs an executable with command-line arguments under the desktop session user's normal token,
+/// waiting briefly so short-lived setup tasks (like importing Quick Access pins) finish cleanly.
+pub fn program_args(target: &str, args: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    let target = target.trim().trim_matches('"');
+    if target.is_empty() {
+        return false;
+    }
+    let cmd = format!("\"{target}\" {args}");
+    if elevated() && as_session_user(&cmd, 5000) {
+        return true;
+    }
+    Command::new(target)
+        .args(args.split_whitespace())
+        .creation_flags(NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// This process really has admin rights: the Administrators group is on. The "basic user" token says it is elevated too
@@ -78,17 +97,18 @@ fn elevated() -> bool {
 /// Starts `cmdline` with the token of the session's own shell host (sihost.exe, always there and never elevated; Explorer
 /// when it is missing): the token a program started from the desktop gets. Needs an elevated caller (CreateProcessWithTokenW
 /// wants SeImpersonatePrivilege). False when nothing was started.
-fn as_session_user(cmdline: &str) -> bool {
+fn as_session_user(cmdline: &str, wait_ms: u32) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
         Security::{DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary},
         System::{
             Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
             RemoteDesktop::ProcessIdToSessionId,
-            Threading::{CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW},
+            Threading::{CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW, WaitForSingleObject},
         },
     };
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const LOGON_WITH_PROFILE: u32 = 1;
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     unsafe {
         let mut mine = 0u32;
@@ -141,9 +161,12 @@ fn as_session_user(cmdline: &str) -> bool {
             si.cb = size_of::<STARTUPINFOW>() as u32;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut cmd = wide(cmdline);
-            let ok = CreateProcessWithTokenW(prim, 0, std::ptr::null(), cmd.as_mut_ptr(), CREATE_UNICODE_ENVIRONMENT, std::ptr::null(), dir.as_ptr(), &si, &mut pi) != 0;
+            let ok = CreateProcessWithTokenW(prim, LOGON_WITH_PROFILE, std::ptr::null(), cmd.as_mut_ptr(), CREATE_UNICODE_ENVIRONMENT, std::ptr::null(), dir.as_ptr(), &si, &mut pi) != 0;
             CloseHandle(prim);
             if ok {
+                if wait_ms > 0 {
+                    WaitForSingleObject(pi.hProcess, wait_ms);
+                }
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
                 return true;
