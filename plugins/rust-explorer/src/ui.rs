@@ -1464,8 +1464,11 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         }
     } else if m == WM_MOUSEMOVE {
         let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-        if smooth_det && let Some((ox, oy)) = DRAG_ORIGIN.get() {
-            let (dx, dy) = (GetSystemMetrics(SM_CXDRAG).max(4), GetSystemMetrics(SM_CYDRAG).max(4));
+        if (wp & 0x0001) == 0 {
+            DRAG_ORIGIN.set(None);
+            PRESS_ROW.set(None);
+        } else if smooth_det && let Some((ox, oy)) = DRAG_ORIGIN.get() {
+            let (dx, dy) = (GetSystemMetrics(SM_CXDRAG).max(6), GetSystemMetrics(SM_CYDRAG).max(6));
             if (x - ox).abs() > dx || (y - oy).abs() > dy {
                 DRAG_ORIGIN.set(None);
                 PRESS_ROW.set(None);
@@ -1482,7 +1485,11 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         }
     } else if m == WM_MOUSELEAVE {
         redraw_row(h, ROWHOT.replace(-1));
-    } else if m == WM_SETFOCUS || m == WM_KILLFOCUS {
+    } else if matches!(m, WM_KILLFOCUS | 0x0215 /* WM_CAPTURECHANGED */ | 0x001F /* WM_CANCELMODE */) {
+        DRAG_ORIGIN.set(None);
+        PRESS_ROW.set(None);
+        InvalidateRect(h, ptr::null(), 0);
+    } else if m == WM_SETFOCUS {
         InvalidateRect(h, ptr::null(), 0);
     }
     if m == WM_NOTIFY {

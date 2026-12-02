@@ -2774,14 +2774,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         }
                     }
                     30 => {
-                        let (_, _, paths) = selected();
-                        match real_paths(&paths) {
-                            Ok(p) if !p.is_empty() => {
-                                let _ = sh::drag(h, &p);
-                                reload(h);
+                        if GetKeyState(0x01) < 0 {
+                            let (_, _, paths) = selected();
+                            match real_paths(&paths) {
+                                Ok(p) if !p.is_empty() => {
+                                    let _ = sh::drag(h, &p);
+                                    reload(h);
+                                }
+                                Err(e) => warn(h, &e),
+                                _ => {}
                             }
-                            Err(e) => warn(h, &e),
-                            _ => {}
                         }
                     }
                     _ => {}
