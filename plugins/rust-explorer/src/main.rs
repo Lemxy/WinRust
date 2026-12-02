@@ -1005,18 +1005,28 @@ fn tree_size(p: &std::path::Path, stale: &dyn Fn() -> bool) -> u64 {
 }
 
 /// Fills the Size column of the folders in `dir` in the background, one folder at a time; a new listing stops it.
-/// shortcut: walks with read_dir (no MFT, no cache); a drive root is skipped because that walk is the whole disk.
+/// shortcut: walks with read_dir (no MFT, no cache); a drive root or spinning HDD is skipped so navigating folders
+/// does not saturate mechanical disks with recursive seeks.
 fn folder_sizes(h: HWND, dir: PathBuf, names: Vec<String>) {
-    if desk() || dir.parent().is_none() || names.is_empty() { return; }
-    let (era, hw) = (GEN.load(Relaxed), h as usize);
-    std::thread::spawn(move || {
-        let stale = || GEN.load(Relaxed) != era;
-        for name in names {
-            let n = tree_size(&dir.join(&name), &stale);
-            if stale() { return; }
-            unsafe { PostMessageW(hw as HWND, WM_DIRSIZE, Box::into_raw(Box::new((era, name, n))) as usize, 0) };
-        }
+    if desk() || dir.parent().is_none() || names.is_empty() || jobs::seek_penalty(&dir) { return; }
+    static DIRSIZE_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf, Vec<String>)>> = std::sync::OnceLock::new();
+    let tx = DIRSIZE_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(u32, usize, PathBuf, Vec<String>)>();
+        std::thread::spawn(move || {
+            for (era, hw, dir, names) in rx {
+                let stale = || GEN.load(Relaxed) != era;
+                if stale() { continue; }
+                for name in names {
+                    if stale() { break; }
+                    let n = tree_size(&dir.join(&name), &stale);
+                    if stale() { break; }
+                    unsafe { PostMessageW(hw as HWND, WM_DIRSIZE, Box::into_raw(Box::new((era, name, n))) as usize, 0) };
+                }
+            }
+        });
+        tx
     });
+    let _ = tx.send((GEN.load(Relaxed), h as usize, dir, names));
 }
 
 fn reload(h: HWND) { load(h, cur_dir()); }
@@ -2245,8 +2255,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 0
             }
-            // WM_DEVICECHANGE: a drive came or went (device tree changed, arrival, removal): the pane lists them (#186)
-            0x0219 if !desk() && matches!(wp, 0x0007 | 0x8000 | 0x8004) => { ui::nav_refresh(); 1 }
+            // WM_DEVICECHANGE: a drive came or went (device tree changed, arrival, removal): debounce so bus resets don't stall (#186)
+            0x0219 if !desk() && matches!(wp, 0x0007 | 0x8000 | 0x8004) => { SetTimer(h, 9, 400, None); 1 }
             WM_ERASEBKGND if desk() && desk::erase(wp as _, h) => 1,
             WM_WINDOWPOSCHANGING if desk() => { // the desktop never rises above other windows
                 let wp = &mut *(lp as *mut WINDOWPOS);
@@ -2502,6 +2512,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // a click on the desktop itself, not on the icon list (which has its own NM_RCLICK menu): icons hidden, or
             // a secondary monitor, where the list does not reach (#125)
             WM_CONTEXTMENU if desk() && (icons_hidden() || wp as HWND == h) => { bg_menu(h); 0 }
+            WM_TIMER if !desk() && wp == 9 => {
+                KillTimer(h, 9);
+                jobs::clear_seek_cache();
+                ui::nav_refresh();
+                0
+            }
             WM_DESKCHANGED => { SetTimer(h, 8, 300, None); 0 } // debounce
             // waits out a drag or an open name box
             WM_TIMER if desk() && wp == 8 => {
