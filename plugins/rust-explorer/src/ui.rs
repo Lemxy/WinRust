@@ -4,9 +4,20 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use crate::cfg::{self, Col, ViewMode};
-use std::{cell::Cell, collections::HashMap, path::Path};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    path::Path,
+    sync::{
+        Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed},
+    },
+};
 use windows_sys::Win32::{
-    Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+    Graphics::{
+        Dwm::{DwmFlush, DwmSetWindowAttribute},
+        Gdi::*,
+    },
     System::{
         LibraryLoader::{GetProcAddress, LoadLibraryW},
         SystemInformation::GetTickCount64,
@@ -32,7 +43,7 @@ pub fn init_fonts() {
 
 /// Active UI typeface: `"Inter"` when enabled in Settings and loaded, otherwise the classic system UI font.
 pub fn active_face() -> &'static str {
-    if cfg::get().use_inter && INTER_LOADED.load(Relaxed) { "Inter" } else { ui_face() }
+    if cfg::use_inter() && INTER_LOADED.load(Relaxed) { "Inter" } else { ui_face() }
 }
 
 // sunk surfaces: darker than the window on the dark styles, white on the light one
@@ -43,6 +54,7 @@ pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
 pub const CHROME_H: i32 = 88;
 pub const STATUS_H: i32 = 26;
 pub const WM_UI: u32 = WM_APP + 4; // chrome / list -> window: wp = action, lp = arg
+const WM_SMOOTH_TICK: u32 = WM_APP + 14; // DWM VSync pacer -> list
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 
 // what the pointer is over / what a click does
@@ -100,8 +112,63 @@ thread_local! {
     static ANCHOR_ROW: Cell<isize> = const { Cell::new(-1) }; // Shift-click anchor row in smooth Details mode
     static DRAG_ORIGIN: Cell<Option<(i32, i32)>> = const { Cell::new(None) }; // pending drag origin before threshold
     static PRESS_ROW: Cell<Option<usize>> = const { Cell::new(None) }; // already-selected row pressed without modifiers
+    static LIST_BACKBUF: Cell<(isize, isize, isize, i32, i32)> = const { Cell::new((0, 0, 0, 0, 0)) }; // (hdc, hbmp, old_bmp, w, h)
+    static LAST_SB_POS: Cell<i32> = const { Cell::new(i32::MIN) }; // avoids redundant SetScrollInfo calls on identical ticks
     static FOLDER_ANIM_T0: Cell<u64> = const { Cell::new(0) }; // folder-open transition start tick
     static CLOSING_TAB: Cell<Option<(usize, u64)>> = const { Cell::new(None) }; // tab index collapsing smoothly
+}
+
+static SMOOTH_LOCK: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static SMOOTH_HWND: AtomicIsize = AtomicIsize::new(0);
+static SMOOTH_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn smooth_pacer_state() -> &'static (Mutex<bool>, Condvar) {
+    SMOOTH_LOCK.get_or_init(|| {
+        let pair = (Mutex::new(false), Condvar::new());
+        std::thread::spawn(|| {
+            let (lock, cvar) = smooth_pacer_state();
+            loop {
+                {
+                    let mut running = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*running {
+                        running = cvar.wait(running).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                if unsafe { DwmFlush() } != 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                let running = lock.lock().map(|g| *g).unwrap_or(false);
+                if !running {
+                    continue;
+                }
+                let hwnd = SMOOTH_HWND.load(Relaxed) as HWND;
+                if !hwnd.is_null() && !SMOOTH_PENDING.swap(true, Relaxed) {
+                    unsafe { PostMessageW(hwnd, WM_SMOOTH_TICK, 0, 0) };
+                }
+            }
+        });
+        pair
+    })
+}
+
+fn start_smooth_pacer(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    SMOOTH_HWND.store(hwnd as isize, Relaxed);
+    SMOOTH_PENDING.store(false, Relaxed);
+    let (lock, cvar) = smooth_pacer_state();
+    if let Ok(mut running) = lock.lock() && !*running {
+        *running = true;
+        cvar.notify_all();
+    }
+}
+
+fn stop_smooth_pacer() {
+    SMOOTH_PENDING.store(false, Relaxed);
+    if let Some((lock, _)) = SMOOTH_LOCK.get() && let Ok(mut running) = lock.lock() {
+        *running = false;
+    }
 }
 
 /// Critically-damped spring scroller with wheel-speed acceleration for 120fps silky-smooth gliding.
@@ -258,15 +325,14 @@ pub fn start_tab_close(tab_hwnd: HWND, idx: usize) {
     }
 }
 
-pub fn cancel_smooth_scroll(list: HWND) {
+pub fn cancel_smooth_scroll(_list: HWND) {
     SMOOTH.with_borrow_mut(|s| s.reset());
-    if !list.is_null() {
-        unsafe { KillTimer(list, 11); }
-    }
+    stop_smooth_pacer();
 }
 
 pub fn reset_smooth_scroll(list: HWND) {
     SCROLL_Y.set(0.0);
+    LAST_SB_POS.set(i32::MIN);
     ANCHOR_ROW.set(-1);
     DRAG_ORIGIN.set(None);
     PRESS_ROW.set(None);
@@ -274,6 +340,51 @@ pub fn reset_smooth_scroll(list: HWND) {
     if !list.is_null() {
         unsafe { sync_smooth_scroll(list); }
     }
+}
+
+unsafe fn ensure_backbuf(wdc: HDC, w: i32, h: i32) -> HDC {
+    let (dc, bmp, _old, cw, ch) = LIST_BACKBUF.get();
+    if dc != 0 && bmp != 0 && cw == w && ch == h {
+        return dc as HDC;
+    }
+    free_backbuf();
+    let ndc = CreateCompatibleDC(wdc);
+    let nbmp = CreateCompatibleBitmap(wdc, w, h);
+    let nold = SelectObject(ndc, nbmp);
+    LIST_BACKBUF.set((ndc as isize, nbmp as isize, nold as isize, w, h));
+    ndc
+}
+
+unsafe fn free_backbuf() {
+    let (dc, bmp, old, _, _) = LIST_BACKBUF.replace((0, 0, 0, 0, 0));
+    if dc != 0 {
+        if old != 0 {
+            SelectObject(dc as HDC, old as HGDIOBJ);
+        }
+        if bmp != 0 {
+            DeleteObject(bmp as HGDIOBJ);
+        }
+        DeleteDC(dc as HDC);
+    }
+}
+
+unsafe fn fill_fast(dc: HDC, r: RECT, c: u32, rad: i32) {
+    if r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    let rad = if winrust_common::style::style().square() { 0 } else { rad };
+    let old_c = SetDCBrushColor(dc, c);
+    let br = GetStockObject(DC_BRUSH);
+    if rad <= 0 {
+        FillRect(dc, &r, br as HBRUSH);
+    } else {
+        let ob = SelectObject(dc, br);
+        let op = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, rad, rad);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+    }
+    SetDCBrushColor(dc, old_c);
 }
 
 /// True when `Details` view uses our independent pixel-exact double-buffered viewport instead of Win32 row-snapped scrolling.
@@ -295,6 +406,10 @@ unsafe fn smooth_details_bounds(list: HWND) -> (i32, i32, i32, i32, f32) {
 }
 
 unsafe fn update_vert_sb_pos(list: HWND, pos: i32) {
+    if LAST_SB_POS.get() == pos {
+        return;
+    }
+    LAST_SB_POS.set(pos);
     let mut si: SCROLLINFO = std::mem::zeroed();
     si.cbSize = size_of::<SCROLLINFO>() as u32;
     si.fMask = SIF_POS;
@@ -311,6 +426,8 @@ pub unsafe fn sync_smooth_scroll(list: HWND) {
     let total_h = count.saturating_mul(rh);
     let y = SCROLL_Y.get().clamp(0.0, max_pos);
     SCROLL_Y.set(y);
+    let pos_i = y.round() as i32;
+    LAST_SB_POS.set(pos_i);
     let mut si: SCROLLINFO = std::mem::zeroed();
     si.cbSize = size_of::<SCROLLINFO>() as u32;
     si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
@@ -318,12 +435,25 @@ pub unsafe fn sync_smooth_scroll(list: HWND) {
         si.nMin = 0;
         si.nMax = total_h - 1;
         si.nPage = view_h as u32;
-        si.nPos = y.round() as i32;
+        si.nPos = pos_i;
     }
     SetScrollInfo(list, SB_VERT as i32, &si, 1);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
     InvalidateRect(list, &rc(0, header_height(list), cr.right, cr.bottom), 0);
+}
+
+/// Centers `idx` vertically in the viewport when `smooth_details_on()` is active. Returns `false` if list is not sized yet.
+pub unsafe fn center_row_smooth(list: HWND, idx: isize) -> bool {
+    let (_, view_h, rh, count, max_pos) = smooth_details_bounds(list);
+    if idx < 0 || idx >= count as isize || view_h <= rh {
+        return false;
+    }
+    let next = ((idx as i32 * rh) - (view_h - rh) / 2).clamp(0, max_pos as i32) as f32;
+    SCROLL_Y.set(next);
+    update_vert_sb_pos(list, next.round() as i32);
+    invalidate_body(list);
+    true
 }
 
 unsafe fn smooth_row_at(list: HWND, client_y: i32) -> isize {
@@ -489,21 +619,32 @@ thread_local! {
     static FONTS: Cell<(isize, isize)> = const { Cell::new((0, 0)) }; // (name, details) fonts of the list rows
 }
 
-/// "Today, 09:48" / "Yesterday, 21:50" for recent files, the plain date otherwise.
-pub(crate) fn friendly_date(ft: u64) -> String {
+fn today_yest_ymd() -> (String, String) {
+    let mut now: windows_sys::Win32::Foundation::FILETIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
+    let now = (now.dwHighDateTime as u64) << 32 | now.dwLowDateTime as u64;
+    (date_text(now), date_text(now.saturating_sub(864_000_000_000))) // 24 h in 100 ns ticks
+}
+
+pub(crate) fn friendly_date_with_days(ft: u64, today: &str, yest: &str) -> String {
     if ft == 0 {
         return String::new();
     }
     let s = date_text(ft);
-    let mut now: windows_sys::Win32::Foundation::FILETIME = unsafe { std::mem::zeroed() };
-    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
-    let now = (now.dwHighDateTime as u64) << 32 | now.dwLowDateTime as u64;
-    let (today, yest) = (date_text(now), date_text(now.saturating_sub(864_000_000_000))); // 24 h in 100 ns ticks
     match s.get(..10) {
         Some(d) if s.len() >= 16 && today.get(..10) == Some(d) => tf!("Сегодня, {}", "Today, {}", ja: "今日 {}", pt: "Hoje, {}", zh: "今天 {}", es: "Hoy, {}", &s[11..]),
         Some(d) if s.len() >= 16 && yest.get(..10) == Some(d) => tf!("Вчера, {}", "Yesterday, {}", ja: "昨日 {}", pt: "Ontem, {}", zh: "昨天 {}", es: "Ayer, {}", &s[11..]),
         _ => s,
     }
+}
+
+/// "Today, 09:48" / "Yesterday, 21:50" for recent files, the plain date otherwise.
+pub(crate) fn friendly_date(ft: u64) -> String {
+    if ft == 0 {
+        return String::new();
+    }
+    let (today, yest) = today_yest_ymd();
+    friendly_date_with_days(ft, &today, &yest)
 }
 
 /// "3 items" with the right plural: the status line counts rows and the selection.
@@ -522,7 +663,66 @@ fn items_text(k: usize) -> String {
     }
 }
 
+struct DetailsFrame {
+    cols: Vec<Col>,
+    cw: Vec<i32>,
+    x_base: Vec<i32>,
+    himl: isize,
+    iw: i32,
+    ih: i32,
+    focus: bool,
+    bg: u32,
+    text_c: u32,
+    dim_c: u32,
+    accent_c: u32,
+    line_c: u32,
+    today_ymd: String,
+    yest_ymd: String,
+    need_meta: bool,
+    clear_bg: bool,
+}
+
+impl DetailsFrame {
+    unsafe fn build(list: HWND, cfg_now: &cfg::Config, clear_bg: bool) -> Self {
+        let cols = ST.with(|c| c.try_borrow().map_or_else(|_| cfg_now.cols.clone(), |s| s.cols.clone()));
+        let total_cols = 1 + cols.len();
+        let cw: Vec<i32> = (0..total_cols).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
+        let mut x_base = Vec::with_capacity(total_cols);
+        let mut acc = 0;
+        for &w in &cw {
+            x_base.push(acc);
+            acc += w;
+        }
+        let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
+        let (mut iw, mut ih) = (0, 0);
+        if himl != 0 {
+            ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
+        }
+        let p = pal();
+        let (today_ymd, yest_ymd) = today_yest_ymd();
+        Self {
+            need_meta: cols.contains(&Col::Dimensions) || cols.contains(&Col::Date),
+            cols,
+            cw,
+            x_base,
+            himl,
+            iw,
+            ih,
+            focus: GetFocus() == list,
+            bg: listbg(),
+            text_c: p.text,
+            dim_c: p.dim,
+            accent_c: p.accent,
+            line_c: p.line,
+            today_ymd,
+            yest_ymd,
+            clear_bg,
+        }
+    }
+}
+
 fn col_cell_text(
+    frame: &DetailsFrame,
     col: Col,
     name: &str,
     is_dir: bool,
@@ -537,10 +737,10 @@ fn col_cell_text(
     let p = Path::new(name);
     let hit_of_search = p.is_absolute();
     match col {
-        Col::Date => (friendly_date(if date_taken > 0 { date_taken } else { time }), DT_LEFT),
-        Col::DateCreated => (friendly_date(created), DT_LEFT),
-        Col::DateModified => (friendly_date(time), DT_LEFT),
-        Col::DateAccessed => (friendly_date(accessed), DT_LEFT),
+        Col::Date => (friendly_date_with_days(if date_taken > 0 { date_taken } else { time }, &frame.today_ymd, &frame.yest_ymd), DT_LEFT),
+        Col::DateCreated => (friendly_date_with_days(created, &frame.today_ymd, &frame.yest_ymd), DT_LEFT),
+        Col::DateModified => (friendly_date_with_days(time, &frame.today_ymd, &frame.yest_ymd), DT_LEFT),
+        Col::DateAccessed => (friendly_date_with_days(accessed, &frame.today_ymd, &frame.yest_ymd), DT_LEFT),
         Col::Type => {
             let kind = if hit_of_search {
                 p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned())
@@ -569,8 +769,7 @@ unsafe fn header_height(list: HWND) -> i32 {
     (hr.bottom - hr.top).max(0)
 }
 
-/// Renders a single row in `Details` view at `(r_top, r_bot)` — shared between `CDDS_ITEMPREPAINT` and `CDDS_POSTPAINT`
-/// so pixel-by-pixel smooth scrolling smoothly reveals the partially-scrolled bottom row without gaps.
+/// Renders a single row in `Details` view using precomputed frame metrics and fast GDI fills.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_details_row(
     dc: HDC,
@@ -582,11 +781,10 @@ unsafe fn draw_details_row(
     r_bot: i32,
     anim_e: f32,
     cfg_now: &cfg::Config,
+    frame: &DetailsFrame,
 ) {
-    let need_meta = cfg_now.cols.contains(&Col::Dimensions) || cfg_now.cols.contains(&Col::Date);
     let row = ST.with(|c| {
         let mut st = c.try_borrow_mut().ok()?;
-        let cols = st.cols.clone();
         let State { dir, rows, .. } = &mut *st;
         let r = rows.get_mut(i)?;
         if !r.hdr {
@@ -597,81 +795,77 @@ unsafe fn draw_details_row(
                 r.icon_asked = true;
                 queue_custom_icon(i, dir.join(&r.name));
             }
-            if need_meta && !r.meta_asked && !r.dir && crate::meta::is_media_ext(&r.name) {
+            if frame.need_meta && !r.meta_asked && !r.dir && crate::meta::is_media_ext(&r.name) {
                 r.meta_asked = true;
                 queue_meta(i, dir.join(&r.name));
             }
         }
         Some((
             r.name.clone(), r.dir, r.size, r.time, r.created, r.accessed, r.attrs,
-            r.dims, r.date_taken, r.icon, r.hdr, cols,
+            r.dims, r.date_taken, r.icon, r.hdr,
         ))
     });
-    let Some((name, is_dir, size, time, created, accessed, attrs, dims, date_taken, icon, hdr, cols)) = row else {
+    let Some((name, is_dir, size, time, created, accessed, attrs, dims, date_taken, icon, hdr)) = row else {
         return;
     };
-    let row_r = rc(0, r_top, cr.right, r_bot);
-    let b = CreateSolidBrush(listbg());
-    FillRect(dc, &row_r, b);
-    DeleteObject(b);
+    if frame.clear_bg {
+        fill_fast(dc, rc(0, r_top, cr.right, r_bot), frame.bg, 0);
+    }
     let slide_x = ((1.0 - anim_e) * sc(16) as f32) as i32;
     if hdr {
         let x0 = r_left + slide_x;
         if FONTS.get().0 == 0 { FONTS.set((font(14, 400, active_face()), font(13, 400, active_face()))); }
         SetBkMode(dc, TRANSPARENT as i32);
         let of = SelectObject(dc, FONTS.get().0 as HFONT);
-        text(dc, &name[1..], rc(x0 + sc(16), r_top + sc(8), cr.right, r_bot), mix(listbg(), pal().accent, anim_e), DT_LEFT);
-        fill(dc, rc(sc(16), r_bot - 1, cr.right - sc(16), r_bot), pal().line, 0);
+        text(dc, &name[1..], rc(x0 + sc(16), r_top + sc(8), cr.right, r_bot), mix(frame.bg, frame.accent_c, anim_e), DT_LEFT);
+        fill_fast(dc, rc(sc(16), r_bot - 1, cr.right - sc(16), r_bot), frame.line_c, 0);
         SelectObject(dc, of);
         return;
     }
     let sel = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32 & (LVIS_SELECTED | LVIS_DROPHILITED) != 0;
     let hot = ROWHOT.get() == i as isize;
-    let focus = GetFocus() == list;
     let pill = rc(sc(6), r_top + sc(2), cr.right - sc(6), r_bot - sc(2));
-    let bg = match (sel, focus) {
-        (true, true) => mix(listbg(), pal().accent, if hot { 0.26 } else { 0.20 }),
-        (true, false) => mix(listbg(), pal().text, 0.10),
-        _ if hot => mix(listbg(), pal().text, 0.055),
-        _ if cfg_now.zebra && i % 2 == 1 => mix(listbg(), pal().text, 0.028),
-        _ => listbg(),
+    let bg = match (sel, frame.focus) {
+        (true, true) => mix(frame.bg, frame.accent_c, if hot { 0.26 } else { 0.20 }),
+        (true, false) => mix(frame.bg, frame.text_c, 0.10),
+        _ if hot => mix(frame.bg, frame.text_c, 0.055),
+        _ if cfg_now.zebra && i % 2 == 1 => mix(frame.bg, frame.text_c, 0.028),
+        _ => frame.bg,
     };
-    if bg != listbg() {
+    if bg != frame.bg {
         if cfg_now.enhanced_hover && (sel || hot) {
-            fill(dc, pill, mix(pal().line, pal().accent, if sel { 0.6 } else { 0.32 }), sc(10));
-            fill(dc, rc(pill.left + 1, pill.top + 1, pill.right - 1, pill.bottom - 1), mix(listbg(), bg, anim_e), sc(9));
+            fill_fast(dc, pill, mix(frame.line_c, frame.accent_c, if sel { 0.6 } else { 0.32 }), sc(10));
+            fill_fast(dc, rc(pill.left + 1, pill.top + 1, pill.right - 1, pill.bottom - 1), mix(frame.bg, bg, anim_e), sc(9));
         } else {
-            fill(dc, pill, mix(listbg(), bg, anim_e), sc(10));
+            fill_fast(dc, pill, mix(frame.bg, bg, anim_e), sc(10));
         }
     }
     if sel {
-        fill(dc, rc(pill.left, pill.top + sc(8), pill.left + sc(3), pill.bottom - sc(8)), if focus { pal().accent } else { pal().dim }, sc(3));
+        fill_fast(dc, rc(pill.left, pill.top + sc(8), pill.left + sc(3), pill.bottom - sc(8)), if frame.focus { frame.accent_c } else { frame.dim_c }, sc(3));
     }
-    let total_cols = 1 + cols.len();
-    let cw: Vec<i32> = (0..total_cols).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
-    let x: Vec<i32> = (0..total_cols).map(|k| r_left + slide_x + cw[..k].iter().sum::<i32>()).collect();
-    let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
-    let (mut iw, mut ih) = (0, 0);
-    ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
-    if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + sc(16), (r_top + r_bot - ih) / 2, ILD_TRANSPARENT); }
+    let x0 = r_left + slide_x + frame.x_base[0];
+    if icon >= 0 && frame.himl != 0 {
+        ImageList_Draw(frame.himl as _, icon, dc, x0 + sc(16), (r_top + r_bot - frame.ih) / 2, ILD_TRANSPARENT);
+    }
     if FONTS.get().0 == 0 { FONTS.set((font(14, 400, active_face()), font(13, 400, active_face()))); }
     let (f_name, f_det) = FONTS.get();
     SetBkMode(dc, TRANSPARENT as i32);
     let of = SelectObject(dc, f_name as HFONT);
     let p = Path::new(&name);
-    let shown = if p.is_absolute() { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
-    let c0_right = x.get(1).copied().unwrap_or(cr.right) - sc(8);
-    text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r_top, c0_right, r_bot), mix(listbg(), pal().text, anim_e), DT_LEFT);
+    let shown = if p.is_absolute() { p.file_name().map_or(name.as_str(), |n| n.to_str().unwrap_or(name.as_str())) } else { name.as_str() };
+    let c0_right = frame.x_base.get(1).map_or(cr.right, |&xb| r_left + slide_x + xb) - sc(8);
+    text(dc, shown, rc(x0 + sc(16) + frame.iw + sc(12), r_top, c0_right, r_bot), mix(frame.bg, frame.text_c, anim_e), DT_LEFT);
     SelectObject(dc, f_det as HFONT);
-    let dim = mix(listbg(), if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim }, anim_e);
-    for (idx, &col) in cols.iter().enumerate() {
+    let dim = mix(frame.bg, if sel { mix(frame.dim_c, frame.text_c, 0.45) } else { frame.dim_c }, anim_e);
+    for (idx, &col) in frame.cols.iter().enumerate() {
         let ci = idx + 1;
-        let (cell_txt, align) = col_cell_text(col, &name, is_dir, size, time, created, accessed, attrs, dims, date_taken);
+        let (cell_txt, align) = col_cell_text(frame, col, &name, is_dir, size, time, created, accessed, attrs, dims, date_taken);
         if cell_txt.is_empty() { continue; }
+        let xci = r_left + slide_x + frame.x_base[ci];
         let (left, right) = if align & DT_RIGHT != 0 {
-            (x[ci], x[ci] + cw[ci] - sc(14))
+            (xci, xci + frame.cw[ci] - sc(14))
         } else {
-            (x[ci] + sc(10), x[ci] + cw[ci] - sc(8))
+            (xci + sc(10), xci + frame.cw[ci] - sc(8))
         };
         if right > left {
             text(dc, &cell_txt, rc(left, r_top, right, r_bot), dim, align);
@@ -816,14 +1010,15 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             // Details view
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
-            draw_details_row(dc, list, cr, i, r.left, r.top, r.bottom, anim_e, &cfg_now);
+            let frame = DetailsFrame::build(list, &cfg_now, true);
+            draw_details_row(dc, list, cr, i, r.left, r.top, r.bottom, anim_e, &cfg_now, &frame);
             CDRF_SKIPDEFAULT as isize
         }
         _ => CDRF_DODEFAULT as isize,
     }
 }
 
-/// Flicker-free offscreen-backbuffered painter for independent pixel smooth `Details` scrolling (`SCROLL_Y`).
+/// Flicker-free cached-backbuffer painter for independent pixel smooth `Details` scrolling (`SCROLL_Y`).
 unsafe fn paint_smooth_details(list: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(list, &mut ps);
@@ -836,16 +1031,13 @@ unsafe fn paint_smooth_details(list: HWND) {
 
     let w = cr.right.max(1);
     let h = view_h.max(1);
-    let dc = CreateCompatibleDC(wdc);
-    let bmp = CreateCompatibleBitmap(wdc, w, h);
-    let old_bmp = SelectObject(dc, bmp);
-
-    let bg = CreateSolidBrush(listbg());
-    FillRect(dc, &rc(0, 0, w, h), bg);
-    DeleteObject(bg);
+    let dc = ensure_backbuf(wdc, w, h);
 
     let cfg_now = cfg::get();
     let anim_e = folder_anim_e(&cfg_now);
+    let frame = DetailsFrame::build(list, &cfg_now, false);
+    fill_fast(dc, rc(0, 0, w, h), frame.bg, 0);
+
     if count <= 0 {
         draw_empty_state(dc, w, h);
     } else {
@@ -855,14 +1047,11 @@ unsafe fn paint_smooth_details(list: HWND) {
         let last = (((sy_i + h - 1) / rh).max(0) as usize).min(count.saturating_sub(1) as usize);
         for i in first..=last {
             let r_top = (i as i32) * rh - sy_i;
-            draw_details_row(dc, list, off_cr, i, h_left, r_top, r_top + rh, anim_e, &cfg_now);
+            draw_details_row(dc, list, off_cr, i, h_left, r_top, r_top + rh, anim_e, &cfg_now, &frame);
         }
     }
 
     BitBlt(wdc, 0, hdr_bot, cr.right, view_h, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, old_bmp);
-    DeleteObject(bmp);
-    DeleteDC(dc);
     EndPaint(list, &ps);
 
     let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
@@ -1000,7 +1189,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                         let step = if code == 0 || code == 1 { rh as f32 * 2.0 } else { (view_h - rh).max(rh) as f32 };
                         if max_pos > 0.0 {
                             SMOOTH.with_borrow_mut(|s| s.impulse(cur, max_pos, step, dir, None, std::time::Instant::now()));
-                            SetTimer(h, 11, 8, None);
+                            start_smooth_pacer(h);
                         }
                     }
                     6 /* SB_TOP */ | 7 /* SB_BOTTOM */ => {
@@ -1173,24 +1362,25 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 let (_, _, rh, _, max_pos) = smooth_details_bounds(h);
                 if max_pos > 0.0 {
                     SMOOTH.with_borrow_mut(|s| s.impulse(SCROLL_Y.get(), max_pos, rh as f32 * 3.0 * ticks, dir, None, now_inst));
-                    SetTimer(h, 11, 8, None);
+                    start_smooth_pacer(h);
                 }
             } else if view == ViewMode::List {
                 let (cur_pos, max_pos) = scroll_bounds(h, SB_HORZ as i32);
                 if max_pos > 0.0 {
                     SMOOTH.with_borrow_mut(|s| s.impulse(cur_pos, max_pos, sc(160) as f32 * ticks, dir, None, now_inst));
-                    SetTimer(h, 11, 8, None);
+                    start_smooth_pacer(h);
                 }
             } else {
                 let (cur_pos, max_pos) = scroll_bounds(h, SB_VERT as i32);
                 if max_pos > 0.0 {
                     SMOOTH.with_borrow_mut(|s| s.impulse(cur_pos, max_pos, sc(120) as f32 * ticks, dir, None, now_inst));
-                    SetTimer(h, 11, 8, None);
+                    start_smooth_pacer(h);
                 }
             }
             return 0;
         }
-    } else if m == WM_TIMER && wp == 11 {
+    } else if m == WM_SMOOTH_TICK {
+        SMOOTH_PENDING.store(false, Relaxed);
         let view = ST.with(|c| c.try_borrow().map_or(ViewMode::Details, |s| s.view));
         let now_inst = std::time::Instant::now();
         if smooth_det {
@@ -1206,7 +1396,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             InvalidateRect(h, &rc(0, hdr_bot, cr.right, cr.bottom), 0);
             UpdateWindow(h);
             if !active {
-                KillTimer(h, 11);
+                stop_smooth_pacer();
             }
         } else {
             let bar = if view == ViewMode::List { SB_HORZ as i32 } else { SB_VERT as i32 };
@@ -1227,10 +1417,13 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 }
             }
             if !active {
-                KillTimer(h, 11);
+                stop_smooth_pacer();
             }
         }
         return 0;
+    } else if m == WM_DESTROY {
+        stop_smooth_pacer();
+        free_backbuf();
     } else if matches!(m, WM_VSCROLL | WM_HSCROLL | WM_LBUTTONDOWN | WM_KEYDOWN) {
         cancel_smooth_scroll(h);
     } else if m == WM_TIMER && wp == 12 {
@@ -1439,14 +1632,30 @@ pub(crate) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
 /// using the classic system font (`winrust_common::style::sans_face()`).
 pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     SetTextColor(dc, c);
-    if s.is_empty() || !cfg::get().use_inter || !INTER_LOADED.load(Relaxed) || s.is_ascii() {
-        DrawTextW(dc, w(s).as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    let dt = flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    if s.is_empty() || !cfg::use_inter() || !INTER_LOADED.load(Relaxed) || s.is_ascii() {
+        let mut stack = [0u16; 128];
+        let mut n = 0usize;
+        for u in s.encode_utf16() {
+            if n < stack.len() {
+                stack[n] = u;
+                n += 1;
+            } else {
+                n = usize::MAX;
+                break;
+            }
+        }
+        if n != usize::MAX {
+            DrawTextW(dc, stack.as_ptr(), n as i32, &mut r, dt);
+        } else {
+            DrawTextW(dc, w(s).as_ptr(), -1, &mut r, dt);
+        }
         return;
     }
     let mut face_buf = [0u16; 64];
     let flen = GetTextFaceW(dc, 64, face_buf.as_mut_ptr()).max(0) as usize;
     if !String::from_utf16_lossy(&face_buf[..flen]).eq_ignore_ascii_case("Inter") {
-        DrawTextW(dc, w(s).as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        DrawTextW(dc, w(s).as_ptr(), -1, &mut r, dt);
         return;
     }
     let u16s: Vec<u16> = s.encode_utf16().collect();

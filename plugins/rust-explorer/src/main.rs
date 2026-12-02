@@ -250,7 +250,10 @@ thread_local! {
 }
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
-static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false); // Ctrl+H
+static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static PENDING_SELECT: RefCell<Option<String>> = const { RefCell::new(None) };
+} // Ctrl+H
 static NAV: AtomicBool = AtomicBool::new(false); // loading from the back / forward trail: do not record it again
 const WM_NAV: u32 = WM_APP + 3; // wp: 1 back, 2 forward, 3 properties, 4 up (sent from the message loop for Alt+key)
 const WM_DESKCHANGED: u32 = WM_APP + 9; // something appeared or vanished on the desktop
@@ -811,52 +814,162 @@ unsafe fn bg_menu(h: HWND) {
     if id != 0 { reload(h); }
 }
 
-/// Command line -> (folder to open, file to select there). Understands `/select,"C:\a\b.txt"` (what browsers and other
-/// apps pass for "show in folder"), a plain folder, or a plain file path (its folder, file selected).
-fn start_target() -> (PathBuf, Option<String>) {
-    let mut a = env::args().skip(1);
-    let mut p = a.next().unwrap_or_default();
-    if p.to_lowercase().starts_with("/select,") || p.to_lowercase().starts_with("--select") {
-        p = p.get(8..).unwrap_or("").trim_start_matches(',').to_string();
-        if p.is_empty() { p = a.next().unwrap_or_default(); }
+fn normalize_launch_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"');
+    let without_sep = trimmed.trim_end_matches(['\\', '/']);
+    if without_sep.len() == 2 && without_sep.as_bytes()[1] == b':' {
+        PathBuf::from(format!("{without_sep}\\"))
+    } else if !without_sep.is_empty() {
+        PathBuf::from(without_sep)
+    } else {
+        PathBuf::from(trimmed)
     }
-    let p = PathBuf::from(p.trim_matches('"'));
-    if p.as_os_str().is_empty() { return (PathBuf::from("C:\\"), None); }
+}
+
+/// Parses launch arguments -> `(folder to open, item name to select there)`.
+/// Understands Windows Explorer's `/select,"C:\a\b.txt"`, `/n,/select,"..."`, `/e,/select`, `--select=...`,
+/// unquoted paths with spaces, plain file paths, and folder paths.
+fn parse_start_args<I: IntoIterator<Item = String>>(args: I) -> (PathBuf, Option<String>) {
+    let mut explicit_select = false;
+    let mut rest: Vec<String> = Vec::new();
+    for raw in args {
+        if !rest.is_empty() {
+            let t = raw.trim().trim_matches('"');
+            if !t.is_empty() {
+                rest.push(t.to_string());
+            }
+            continue;
+        }
+        let mut s = raw.trim();
+        loop {
+            let low = s.to_ascii_lowercase();
+            if let Some(after) = low
+                .strip_prefix("/n,")
+                .or_else(|| low.strip_prefix("/e,"))
+                .or_else(|| low.strip_prefix("/separate,"))
+                .or_else(|| low.strip_prefix("/reuse,"))
+            {
+                let cut = s.len() - after.len();
+                s = s[cut..].trim_start();
+                continue;
+            }
+            if matches!(low.as_str(), "/n" | "/e" | "/separate" | "/reuse") {
+                s = "";
+                break;
+            }
+            if low.starts_with("/select,") || low.starts_with("--select,") || low.starts_with("--select=") {
+                explicit_select = true;
+                s = s.get(if low.starts_with("/select,") { 8 } else { 9 }..).unwrap_or("").trim_start();
+                break;
+            }
+            if matches!(low.as_str(), "/select" | "--select") {
+                explicit_select = true;
+                s = "";
+                break;
+            }
+            if let Some(after) = low.strip_prefix("/root,") {
+                let cut = s.len() - after.len();
+                s = s[cut..].trim_start();
+                break;
+            }
+            break;
+        }
+        let clean = s.trim_matches('"');
+        if !clean.is_empty() {
+            rest.push(clean.to_string());
+        }
+    }
+    if rest.is_empty() {
+        return (PathBuf::from("C:\\"), None);
+    }
+    let p = normalize_launch_path(&rest.join(" "));
+    if p.as_os_str().is_empty() {
+        return (PathBuf::from("C:\\"), None);
+    }
+    if explicit_select {
+        if let (Some(d), Some(name)) = (p.parent(), p.file_name())
+            && !d.as_os_str().is_empty()
+        {
+            return (d.to_path_buf(), Some(name.to_string_lossy().into_owned()));
+        }
+        return (p, None);
+    }
     match (p.is_file(), p.parent()) {
         (true, Some(d)) => (d.to_path_buf(), p.file_name().map(|n| n.to_string_lossy().into_owned())),
         _ => (p, None),
     }
 }
 
+/// Command line -> (folder to open, file to select there).
+fn start_target() -> (PathBuf, Option<String>) {
+    parse_start_args(env::args().skip(1))
+}
+
 /// Another app asked the shell to show `p` in a folder window (SHOpenFolderAndSelectItems): open its folder here, select it, come to front.
-fn shell_select(h: isize, p: PathBuf) {
+fn shell_select(h: isize, p: PathBuf, deselect_others: bool) {
     let h = h as HWND;
     let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return };
-    if !cur_dir().as_os_str().eq_ignore_ascii_case(dir.as_os_str()) { load(h, dir.to_path_buf()); }
-    select_row(&name.to_string_lossy());
+    let cur = cur_dir().to_string_lossy().into_owned();
+    if shellwin::norm_dir_key(&cur) != shellwin::norm_dir_key(&dir.to_string_lossy()) {
+        load(h, dir.to_path_buf());
+    }
+    select_row_opts(h, &name.to_string_lossy(), deselect_others);
     unsafe {
         if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
         SetForegroundWindow(h);
+        let list = ST.with_borrow(|st| st.list);
+        if !list.is_null() {
+            SetFocus(list);
+        }
+    }
+}
+
+/// Selects and centers the row called `name` in the current folder (automatically revealing hidden files if needed).
+fn select_row_opts(h: HWND, name: &str, deselect_others: bool) {
+    let (mut list, mut row_idx) = ST.with_borrow(|st| (st.list, st.rows.iter().position(|r| r.name.eq_ignore_ascii_case(name))));
+    if row_idx.is_none() && !h.is_null() && !SHOW_HIDDEN.load(Relaxed) && cur_dir().join(name).exists() {
+        SHOW_HIDDEN.store(true, Relaxed);
+        reload(h);
+        (list, row_idx) = ST.with_borrow(|st| (st.list, st.rows.iter().position(|r| r.name.eq_ignore_ascii_case(name))));
+    }
+    let Some(i) = row_idx else { return };
+    unsafe {
+        let mut it: LVITEMW = std::mem::zeroed();
+        it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        if deselect_others {
+            put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
+        }
+        it.state = LVIS_SELECTED | LVIS_FOCUSED;
+        put(list, LVM_SETITEMSTATE, i, &it as *const _ as isize);
+        SetFocus(list);
+        if ui::smooth_details_on() {
+            if !ui::center_row_smooth(list, i as isize) {
+                PENDING_SELECT.set(Some(name.to_string()));
+            }
+        } else {
+            put(list, LVM_ENSUREVISIBLE, i, 0);
+            if ST.with_borrow(|st| st.view == cfg::ViewMode::Details) {
+                let per_page = put(list, LVM_GETCOUNTPERPAGE, 0, 0);
+                if per_page <= 0 {
+                    PENDING_SELECT.set(Some(name.to_string()));
+                } else {
+                    let top = put(list, LVM_GETTOPINDEX, 0, 0);
+                    let target_top = (i as isize - per_page / 2).max(0);
+                    if target_top != top {
+                        put(list, LVM_SCROLL, 0, (target_top - top) * ui::sc(ui::row_h()) as isize);
+                    }
+                }
+            }
+        }
+        if !h.is_null() {
+            ui::status_dirty(h);
+        }
     }
 }
 
 /// Selects and scrolls to the row called `name` in the current folder.
 fn select_row(name: &str) {
-    let (list, i) = ST.with_borrow(|st| (st.list, st.rows.iter().position(|r| r.name.eq_ignore_ascii_case(name))));
-    let Some(i) = i else { return };
-    unsafe {
-        let mut it: LVITEMW = std::mem::zeroed();
-        it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
-        put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize); // the shell selects it alone
-        it.state = LVIS_SELECTED | LVIS_FOCUSED;
-        put(list, LVM_SETITEMSTATE, i, &it as *const _ as isize);
-        if ui::smooth_details_on() {
-            ui::ensure_row_visible_smooth(list, i as isize);
-            InvalidateRect(list, ptr::null(), 0);
-        } else {
-            put(list, LVM_ENSUREVISIBLE, i, 0);
-        }
-    }
+    select_row_opts(MAIN_HWND.load(Relaxed) as HWND, name, true);
 }
 
 /// Back / forward along the visited-folder trail.
@@ -2570,6 +2683,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 } else {
                     ui::layout_children(cw, ch);
                     ui::sync_smooth_scroll(list);
+                    if ch > ui::sc(ui::CHROME_H + ui::STATUS_H + 40)
+                        && let Some(name) = PENDING_SELECT.take()
+                    {
+                        select_row_opts(h, &name, true);
+                    }
                     InvalidateRect(h, ptr::null(), 0);
                 }
                 0
@@ -2877,8 +2995,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_SETFOCUS => { SetFocus(ST.with_borrow(|st| st.list)); 0 }
             WM_APP => { reload(h); 0 }
-            WM_SELECT => { select_row(&Box::from_raw(wp as *mut String)); 0 }
-            shellwin::WM_SHELL_SELECT => { shell_select(h as isize, *Box::from_raw(lp as *mut PathBuf)); 0 }
+            WM_SELECT => { select_row_opts(h, &Box::from_raw(wp as *mut String), true); 0 }
+            shellwin::WM_SHELL_SELECT => {
+                let (p, deselect) = *Box::from_raw(lp as *mut (PathBuf, bool));
+                shell_select(h as isize, p, deselect);
+                0
+            }
             WM_JOB => {
                 let err = *Box::from_raw(wp as *mut Option<String>);
                 reload(h);
@@ -3331,6 +3453,33 @@ mod tests {
         assert_eq!(names(&v), ["b.png", "a.png"]);
         sort_rows(&mut v, cfg::Col::Attributes.id(), true);
         assert_eq!(names(&v), ["b.png", "a.png"]); // "A" < "R"
+    }
+
+    #[test]
+    fn start_args_selects_files_and_folders_from_any_explorer_syntax() {
+        let parse = |items: &[&str]| super::parse_start_args(items.iter().map(|s| s.to_string()));
+        assert_eq!(
+            parse(&["/select,C:\\Users\\Alice\\file.txt"]),
+            (PathBuf::from("C:\\Users\\Alice"), Some("file.txt".into()))
+        );
+        assert_eq!(
+            parse(&["/select", "C:\\Users\\Alice\\My Folder"]),
+            (PathBuf::from("C:\\Users\\Alice"), Some("My Folder".into()))
+        );
+        assert_eq!(
+            parse(&["/n", "/select,\"D:\\Media\\clip.mp4\""]),
+            (PathBuf::from("D:\\Media"), Some("clip.mp4".into()))
+        );
+        assert_eq!(
+            parse(&["/e,/select,D:\\Projects\\WinRust\\"]),
+            (PathBuf::from("D:\\Projects"), Some("WinRust".into()))
+        );
+        assert_eq!(
+            parse(&["--select=C:\\Program", "Files\\App\\app.exe"]),
+            (PathBuf::from("C:\\Program Files\\App"), Some("app.exe".into()))
+        );
+        assert_eq!(parse(&["D:\\Folder\\"]), (PathBuf::from("D:\\Folder"), None));
+        assert_eq!(parse(&["C:\\"]), (PathBuf::from("C:\\"), None));
     }
 }
 

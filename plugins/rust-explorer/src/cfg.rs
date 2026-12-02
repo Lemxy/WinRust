@@ -5,7 +5,10 @@
 use std::{
     env, fs,
     path::PathBuf,
-    sync::{OnceLock, RwLock},
+    sync::{
+        OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use winrust_common::t;
 
@@ -382,6 +385,7 @@ fn cfg_file() -> Option<PathBuf> {
 }
 
 static STATE: OnceLock<RwLock<Config>> = OnceLock::new();
+static USE_INTER: AtomicBool = AtomicBool::new(false);
 
 fn store() -> &'static RwLock<Config> {
     STATE.get_or_init(|| {
@@ -389,8 +393,16 @@ fn store() -> &'static RwLock<Config> {
             .and_then(|f| fs::read_to_string(f).ok())
             .map(|s| parse(&s))
             .unwrap_or_default();
+        USE_INTER.store(cfg.use_inter, Ordering::Relaxed);
         RwLock::new(cfg)
     })
+}
+
+pub fn use_inter() -> bool {
+    if STATE.get().is_none() {
+        let _ = store();
+    }
+    USE_INTER.load(Ordering::Relaxed)
 }
 
 pub fn get() -> Config {
@@ -409,6 +421,7 @@ pub fn save(cfg: &Config) {
 pub fn update(f: impl FnOnce(&mut Config)) -> Config {
     let mut g = store().write().unwrap_or_else(|e| e.into_inner());
     f(&mut g);
+    USE_INTER.store(g.use_inter, Ordering::Relaxed);
     save(&g);
     g.clone()
 }
