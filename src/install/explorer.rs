@@ -102,13 +102,16 @@ fn saved_service_state(name: &str) -> Result<Option<ServiceState>, String> {
     let Some(value) = trim_read((RX_STATE, &format!("{name}State")))? else { return Ok(None) };
     ServiceState::from_status(value).map(Some).ok_or_else(|| tf!("{name}: неверное сохранённое состояние {value}",
         "{name}: invalid saved service state {value}",
+        ja: "{name}: 保存されたサービス状態が無効です ({value})",
+        pt: "{name}: estado de serviço salvo inválido ({value})",
+        zh: "{name}：已保存的服务状态无效（{value}）",
         es: "{name}: estado de servicio guardado no válido {value}"))
 }
 
 fn write_service_start(name: &str, start: u32) -> Result<(), String> {
     change_start(name, start)?;
     if trim_read((&svc_key(name), "Start"))? != Some(start) {
-        return Err(tf!("{name}: не удалось подтвердить тип запуска", "{name}: could not verify the startup mode", es: "{name}: no se pudo verificar el modo de inicio"));
+        return Err(tf!("{name}: не удалось подтвердить тип запуска", "{name}: could not verify the startup mode", ja: "{name}: スタートアップの種類を確認できませんでした", pt: "{name}: não foi possível verificar o tipo de inicialização", zh: "{name}：无法验证启动类型", es: "{name}: no se pudo verificar el modo de inicio"));
     }
     Ok(())
 }
@@ -346,7 +349,7 @@ fn remove_dword((key, name): Dword<'_>) -> Result<(), String> {
         return Err(trim_registry_error(key, name, code));
     }
     if trim_read((key, name))?.is_some() {
-        return Err(tf!("{key}: не удалось подтвердить удаление {name}", "{key}: could not verify the deletion of {name}", es: "{key}: no se pudo verificar la eliminación de {name}"));
+        return Err(tf!("{key}: не удалось подтвердить удаление {name}", "{key}: could not verify the deletion of {name}", ja: "{key}: {name} の削除を確認できませんでした", pt: "{key}: não foi possível verificar a remoção de {name}", zh: "{key}：无法验证对 {name} 的删除", es: "{key}: no se pudo verificar la eliminación de {name}"));
     }
     Ok(())
 }
