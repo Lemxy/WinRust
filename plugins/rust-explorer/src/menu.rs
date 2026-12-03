@@ -1,7 +1,7 @@
 //! The folder's own menu, painted in the window's palette (glyph, label, check mark, submenus) instead of the grey system one.
 //! Each owner-drawn item starts with an MSAAMENUINFO, so screen readers still read its label.
 #![allow(unsafe_op_in_unsafe_fn)]
-use crate::ui::{fill, font, pal, sc, text, ui_face};
+use crate::ui::{active_face, fill, font, pal, sc, text};
 use std::cell::RefCell;
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::{Controls::*, WindowsAndMessaging::*}};
 
@@ -85,7 +85,7 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
             return true;
         }
         let dc = GetDC(h);
-        let f = font(14, 400, ui_face()) as HFONT;
+        let f = font(14, 400, active_face()) as HFONT;
         let old = SelectObject(dc, f as _);
         let mut size: SIZE = std::mem::zeroed();
         GetTextExtentPoint32W(dc, e.label.as_ptr(), e.msaa_len as i32, &mut size);
@@ -108,7 +108,7 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
         fill(dc, RECT { left: r.left + sc(4), top: r.top + sc(1), right: r.right - sc(4), bottom: r.bottom - sc(1) }, pal().hover, sc(8));
     }
     SetBkMode(dc, TRANSPARENT as i32);
-    let (f_txt, f_glyph) = (font(14, 400, ui_face()) as HFONT, font(15, 400, winrust_common::style::icon_face()) as HFONT);
+    let (f_txt, f_glyph) = (font(14, 400, active_face()) as HFONT, font(15, 400, winrust_common::style::icon_face()) as HFONT);
     let old = SelectObject(dc, f_glyph as _);
     text(dc, e.glyph, RECT { left: r.left + sc(12), right: r.left + sc(36), ..r }, pal().dim, DT_CENTER);
     let right = RECT { left: r.right - sc(32), right: r.right - sc(8), ..r };
