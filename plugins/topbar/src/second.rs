@@ -164,13 +164,33 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
     if d < 0 || d % step >= bw || d / step >= n { NONE } else { d / step }
 }
 
+thread_local! {
+    static SEC_BUF: Cell<(HDC, HBITMAP, i32, i32)> = const { Cell::new((null_mut(), null_mut(), 0, 0)) };
+}
+
+unsafe fn sec_buf(wdc: HDC, w: i32, h: i32) -> HDC {
+    let (mut dc, mut bmp, bw, bh) = SEC_BUF.get();
+    if !dc.is_null() && bw == w && bh == h {
+        return dc;
+    }
+    if dc.is_null() {
+        dc = CreateCompatibleDC(wdc);
+    }
+    if !bmp.is_null() {
+        DeleteObject(bmp);
+    }
+    bmp = CreateCompatibleBitmap(wdc, w, h);
+    SelectObject(dc, bmp);
+    SEC_BUF.set((dc, bmp, w, h));
+    dc
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
-    let old = SelectObject(dc, bmp);
+    let dc = sec_buf(wdc, cr.right, cr.bottom);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, _, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -232,9 +252,6 @@ unsafe fn paint(hwnd: HWND) {
 
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
     EndPaint(hwnd, &ps);
 }
 

@@ -1094,15 +1094,29 @@ unsafe fn exe_of(h: HWND) -> String {
     exe
 }
 
+const TOPBAR_CLASS_W: [u16; 6] = [b't' as u16, b'o' as u16, b'p' as u16, b'b' as u16, b'a' as u16, b'r' as u16];
+
 unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
+    // Cheap checks first: >95% of top-level windows are invisible, owned, or tool windows.
+    // Avoiding DwmGetWindowAttribute (IPC to dwm.exe) and GetClassNameW for them saves hundreds of calls per event.
+    if IsWindowVisible(h) == 0 || !GetWindow(h, GW_OWNER).is_null() {
+        return 1;
+    }
     let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-    let mut cloaked = 0u32; // UWP windows that are suspended / on another desktop are visible but cloaked
-    DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
+    if (ex & WS_EX_TOOLWINDOW != 0 && ex & WS_EX_APPWINDOW == 0) || GetWindowTextLengthW(h) <= 0 {
+        return 1;
+    }
+    if SKIP.with_borrow(|s| s.contains(&h)) {
+        return 1;
+    }
     let mut cls = [0u16; 32];
     let n = GetClassNameW(h, cls.as_mut_ptr(), 32) as usize;
-    let ours = String::from_utf16_lossy(&cls[..n]) == "topbar";
-    let skipped = SKIP.with_borrow(|s| s.contains(&h));
-    if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && cloaked == 0 && !ours && GetWindowTextLengthW(h) > 0 && (ex & WS_EX_TOOLWINDOW == 0 || ex & WS_EX_APPWINDOW != 0) && !skipped {
+    if n == TOPBAR_CLASS_W.len() && cls[..n] == TOPBAR_CLASS_W {
+        return 1;
+    }
+    let mut cloaked = 0u32; // UWP windows that are suspended / on another desktop are visible but cloaked
+    DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
+    if cloaked == 0 {
         (*(lp as *mut Vec<HWND>)).push(h);
     }
     1
@@ -1157,6 +1171,26 @@ unsafe fn lnk_target(lnk: &[u16]) -> String {
         icon.ends_with(".exe").then_some(icon)
     })()
     .unwrap_or_default()
+}
+
+/// Like `lnk_icon`, but takes an explicit pixel size (safe from background threads) and only resolves `lnk_target`
+/// via COM if `item_icon` returns null.
+unsafe fn lnk_icon_at(lnk: &[u16], px: i32) -> HICON {
+    let ic = item_icon(&resolve_cmd(&wstr_of(lnk)), px);
+    if !ic.is_null() {
+        return ic;
+    }
+    let target = lnk_target(lnk);
+    let mut icon: HICON = null_mut();
+    if !target.is_empty() {
+        ExtractIconExW(wide(&target).as_ptr(), 0, null_mut(), &mut icon, 1);
+    }
+    if icon.is_null() {
+        let mut sfi: SHFILEINFOW = zeroed();
+        SHGetFileInfoW(lnk.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
+        icon = sfi.hIcon;
+    }
+    icon
 }
 
 /// The target's own icon: SHGetFileInfo on the .lnk adds the shortcut arrow, so that is only the fallback.
@@ -1221,6 +1255,7 @@ unsafe fn reload_icons() {
         }
         icons.clear();
     });
+    fly::clear_icons();
     refresh_buttons();
 }
 
@@ -1521,17 +1556,17 @@ fn refresh_buttons() {
     unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
     let mut btns = vec![Btn { pin: None, wins: vec![], icon: null_mut() }];
     PINS.with_borrow(|pins| btns.extend((0..pins.len()).map(|i| Btn { pin: Some(i), wins: vec![], icon: null_mut() })));
-    let mut loose: Vec<HWND> = Vec::new();
+    let mut loose: Vec<(HWND, String, String, HICON)> = Vec::new();
     let explorer = file_explorer_exe();
     let explorer_pinned = PINS.with_borrow(|p| p.iter().any(|p| p.target == explorer));
     for w in wins {
-        let exe = unsafe { exe_of(w) };
-        let exe = as_pinned_exe(&exe, &explorer, explorer_pinned);
+        let raw_exe = unsafe { exe_of(w) };
+        let exe = as_pinned_exe(&raw_exe, &explorer, explorer_pinned);
+        let (id, icon) = unsafe { win_meta(w) };
         // pins of one exe (two browser profiles, #132) tell their windows apart by AppUserModelID; a pin or window without one
         // takes any window of its exe
         let pin = PINS.with_borrow(|p| {
             let mine: Vec<usize> = (0..p.len()).filter(|&i| !p[i].target.is_empty() && p[i].target == exe).collect();
-            let id = unsafe { win_meta(w).0 };
             if mine.is_empty() {
                 return (0..p.len()).find(|&i| pin_of_other_exe(&p[i].target, &p[i].args, &p[i].aumid, &exe, &id));
             }
@@ -1539,24 +1574,28 @@ fn refresh_buttons() {
         });
         match pin {
             Some(i) => btns[1 + i].wins.push(w),
-            None => loose.push(w),
+            None => loose.push((w, raw_exe, id, icon)),
         }
     }
     // EnumWindows lists by z-order, so clicking a window would jump its button to the front: keep the order they first appeared in
     let mut keys: Vec<String> = vec![String::new(); btns.len()]; // keys[i] belongs to btns[i]; "" matches nothing
     ORDER.with_borrow_mut(|o| {
-        o.retain(|w| loose.contains(w));
-        o.extend(loose.iter().filter(|w| !o.contains(w)).copied().collect::<Vec<_>>());
+        o.retain(|w| loose.iter().any(|l| l.0 == *w));
+        for l in &loose {
+            if !o.contains(&l.0) {
+                o.push(l.0);
+            }
+        }
         for &w in o.iter() {
             // windows of one app share a button (a click then offers the list); generic hosts (Store apps, java...) stay apart (#90)
             // the window's own AppUserModelID is part of the key: a web app installed from Brave runs as brave.exe too (#118, #117)
-            let exe = unsafe { exe_of(w) };
-            let key = format!("{exe}|{}", unsafe { win_meta(w).0 });
-            let same = (!exe.is_empty() && !is_host(&exe)).then(|| keys.iter().position(|k| *k == key)).flatten();
+            let Some((_, exe, id, icon)) = loose.iter().find(|l| l.0 == w) else { continue };
+            let key = format!("{exe}|{id}");
+            let same = (!exe.is_empty() && !is_host(exe)).then(|| keys.iter().position(|k| *k == key)).flatten();
             match same {
                 Some(i) => btns[i].wins.push(w),
                 None => {
-                    btns.push(Btn { pin: None, wins: vec![w], icon: unsafe { win_meta(w).1 } });
+                    btns.push(Btn { pin: None, wins: vec![w], icon: *icon });
                     keys.push(key);
                 }
             }
@@ -1576,13 +1615,21 @@ thread_local! {
     // WM_GETICON round trips, too much for every refresh; re-read after META_TTL (apps set both shortly after start)
     static META: RefCell<HashMap<usize, (u32, u64, String, HICON)>> = RefCell::new(HashMap::new());
 }
-const META_TTL: u64 = 4000;
+const META_TTL_WARM: u64 = 30_000;
+const META_TTL_COLD: u64 = 4_000;
 
 unsafe fn win_meta(w: HWND) -> (String, HICON) {
     let mut pid = 0u32;
     GetWindowThreadProcessId(w, &mut pid);
     let now = now_ms();
-    if let Some(v) = META.with_borrow(|m| m.get(&(w as usize)).filter(|e| e.0 == pid && now.saturating_sub(e.1) < META_TTL).map(|e| (e.2.clone(), e.3))) {
+    if let Some(v) = META.with_borrow(|m| {
+        m.get(&(w as usize))
+            .filter(|e| {
+                let ttl = if e.3.is_null() { META_TTL_COLD } else { META_TTL_WARM };
+                e.0 == pid && now.saturating_sub(e.1) < ttl
+            })
+            .map(|e| (e.2.clone(), e.3))
+    }) {
         return v;
     }
     let v = (win_aumid(w), win_icon(w));
@@ -2406,11 +2453,11 @@ thread_local! {
     static WIN_DIRTY: Cell<bool> = const { Cell::new(false) }; // a window refresh is already scheduled (timer 8)
 }
 
-/// Repaints (GDI+, the costly part) only when something shown changed; `tick`: every 10th tick anyway as a safety net.
+/// Repaints (GDI+, the costly part) only when something shown changed; `tick`: every 60th tick anyway as a safety net.
 unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
     let (last, quiet) = SIG.get();
     let s = view_sig();
-    if s != last || (tick && quiet >= 10) {
+    if s != last || (tick && quiet >= 60) {
         SIG.set((s, 0));
         InvalidateRect(hwnd, null(), 0);
         second::invalidate();
@@ -2588,7 +2635,25 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
 
 thread_local! {
     static BG: Cell<(HDC, HBITMAP, u64)> = const { Cell::new((null_mut(), null_mut(), 0)) }; // cached background layer and its key
+    static BAR_BUF: Cell<(HDC, HBITMAP, i32, i32)> = const { Cell::new((null_mut(), null_mut(), 0, 0)) }; // reusable offscreen backbuffer
     static FONTS: Cell<([HFONT; 4], u64)> = const { Cell::new(([null_mut(); 4], 0)) };
+}
+
+unsafe fn bar_buf(wdc: HDC, w: i32, h: i32) -> HDC {
+    let (mut dc, mut bmp, bw, bh) = BAR_BUF.get();
+    if !dc.is_null() && bw == w && bh == h {
+        return dc;
+    }
+    if dc.is_null() {
+        dc = CreateCompatibleDC(wdc);
+    }
+    if !bmp.is_null() {
+        DeleteObject(bmp);
+    }
+    bmp = CreateCompatibleBitmap(wdc, w, h);
+    SelectObject(dc, bmp);
+    BAR_BUF.set((dc, bmp, w, h));
+    dc
 }
 
 fn key_of(v: impl std::hash::Hash) -> u64 {
@@ -2672,8 +2737,7 @@ unsafe fn paint(hwnd: HWND) {
     GetClientRect(hwnd, &mut cr);
     let h = cr.bottom;
     BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, h));
-    let old = SelectObject(dc, bmp);
+    let dc = bar_buf(wdc, cr.right, h);
     // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
     BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
     SetBkMode(dc, TRANSPARENT as i32);
@@ -2815,9 +2879,6 @@ unsafe fn paint(hwnd: HWND) {
 
     BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
     if BUSY.get() {
         SetTimer(hwnd, 4, 16, None); // next animation frame
     } else {
