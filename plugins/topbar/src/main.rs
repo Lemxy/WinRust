@@ -1907,11 +1907,11 @@ fn layout(w: i32) -> Layout {
     let total_n = btns_len + lead; // + the search and Task View slots
     let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
     let group_n = total_n - i32::from(sl);
-    // centered on search + (Start if not pinned left) + pins only: opening an unpinned window adds a button on the right instead of shifting left
-    let fixed = (PINS.with_borrow(|p| p.len()) as i32 + lead + if sl { 0 } else { 1 }).min(group_n);
+    // the whole visible row is centered — lead buttons, Start, the pins and the windows of apps that are not pinned: opening
+    // a window widens the group and moves its left edge, so the row stays in the middle of the bar, as in Windows 11 (#347)
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
     let right_limit = w - margin - (group_n * (bw + gap) - gap);
-    let centered = (w - (fixed * (bw + gap) - gap)) / 2;
+    let centered = (w - (group_n * (bw + gap) - gap)) / 2;
     let (start_left_x, gear_x) = if sl {
         let sx = sc(GEAR_X.0);
         (sx, sx + bw + gap)
