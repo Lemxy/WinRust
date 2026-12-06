@@ -57,7 +57,7 @@ pub(crate) unsafe fn next_lang(bar: HWND, back: bool) {
     let next = l[match (i, back) { (Some(i), false) => (i + 1) % n, (Some(i), true) => (i + n - 1) % n, (None, _) => 0 }];
     if own {
         ActivateKeyboardLayout(next, 0);
-        InvalidateRect(bar, null(), 0);
+        refresh_lang(bar);
     } else {
         set_lang(bar, next);
     }
@@ -91,7 +91,7 @@ fn chinese_mode(query: impl Fn(WPARAM) -> Option<usize>) -> Option<&'static str>
     Some(if conversion & IME_CMODE_NATIVE as usize != 0 { "中" } else { "英" })
 }
 
-pub(crate) unsafe fn lang_name() -> String {
+unsafe fn lang_name() -> String {
     let focus = focused_window(0, app_window()); // thread 0 follows the foreground input queue, including Start search
     let layout = GetKeyboardLayout(GetWindowThreadProcessId(focus, null_mut()));
     if layout as usize & 0x3ff == LANG_CHINESE as usize { // PRIMARYLANGID
@@ -105,6 +105,14 @@ pub(crate) unsafe fn lang_name() -> String {
         }
     }
     layout_names(layout).1
+}
+
+pub(crate) unsafe fn refresh_lang(bar: HWND) {
+    let label = lang_name();
+    if LANG_LABEL.with_borrow(|last| *last != label) {
+        LANG_LABEL.set(label);
+        InvalidateRect(bar, null(), 0);
+    }
 }
 
 thread_local! {
