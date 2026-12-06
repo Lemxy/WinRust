@@ -210,6 +210,9 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
 
 /// Indices into TAPPS of the icons kept on the bar; the rest live in the chevron flyout.
 pub(crate) fn bar_idx() -> Vec<usize> {
+    if crate::opt(Opt::TrayShowAll) != 0 {
+        return TAPPS.with_borrow(|t| t.iter().enumerate().filter(|(_, x)| !x.hidden).map(|(i, _)| i).collect());
+    }
     let shown = SHOWN.with_borrow(|s| s.clone());
     TAPPS.with_borrow(|t| t.iter().enumerate().filter(|(_, x)| !x.hidden && shown.as_ref().is_some_and(|s| s.contains(&x.key))).map(|(i, _)| i).collect())
 }
@@ -222,6 +225,28 @@ pub(crate) fn tray_count() -> usize {
 pub(crate) fn over_idx() -> Vec<usize> {
     let bar = bar_idx();
     TAPPS.with_borrow(|t| (0..t.len()).filter(|i| !t[*i].hidden && !bar.contains(i)).collect())
+}
+
+/// Distinct non-hidden tray apps for the settings panel: `(exe key, tooltip, borrowed icon, pinned on bar)`.
+pub(crate) fn tray_entries() -> Vec<(String, String, HICON, bool)> {
+    let shown = SHOWN.with_borrow(|s| s.clone());
+    let mut out: Vec<(String, String, HICON, bool)> = Vec::new();
+    TAPPS.with_borrow(|t| {
+        for x in t.iter().filter(|x| !x.hidden && !x.key.is_empty()) {
+            if out.iter().any(|e| e.0 == x.key) {
+                continue;
+            }
+            let pin = shown.as_ref().is_some_and(|s| s.contains(&x.key));
+            out.push((x.key.clone(), x.tip.clone(), x.icon, pin));
+        }
+    });
+    out
+}
+
+/// Resets pinned tray apps back to the default (all live inside the overflow chevron).
+pub(crate) fn clear_shown() {
+    let _ = std::fs::remove_file(appdata_file("topbar-tray.txt"));
+    SHOWN.set(None);
 }
 
 pub(crate) fn toggle_shown(key: &str) {

@@ -166,6 +166,9 @@ thread_local! {
 
 /// Shows the windows of app button `btn` as live previews above it. False when it has no windows (the caller shows the tip).
 pub(crate) unsafe fn show_preview(btn: i32, cx: i32) -> bool {
+    if crate::opt(Opt::NoThumbs) != 0 {
+        return false;
+    }
     let wins: Vec<HWND> = BTNS.with_borrow(|b| b.get(btn as usize).map(|b| b.wins.clone()).unwrap_or_default()).into_iter().filter(|&w| IsWindow(w) != 0).collect();
     let pv = PVWND.get();
     if wins.is_empty() || pv.is_null() || btn <= 0 {
@@ -178,10 +181,19 @@ pub(crate) unsafe fn show_preview(btn: i32, cx: i32) -> bool {
     true
 }
 
+pub(crate) fn preview_card_dims(mode: u32) -> (i32, i32) {
+    match mode {
+        1 => (170, 124), // compact
+        2 => (280, 204), // large
+        _ => (CARD_W, CARD_H),
+    }
+}
+
 unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
     let pad = sc(GAP);
+    let (cw, ch) = preview_card_dims(crate::opt(Opt::ThumbSize));
     let (scw, sch) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-    let (mut rects, tw, th) = grid(wins.len(), scw - sc(16) - 2 * pad, sch / 2, sc(CARD_W), sc(CARD_H), sc(GAP));
+    let (mut rects, tw, th) = grid(wins.len(), scw - sc(16) - 2 * pad, sch / 2, sc(cw), sc(ch), sc(GAP));
     rects.iter_mut().for_each(|r| *r = RECT { left: r.left + pad, top: r.top + pad, right: r.right + pad, bottom: r.bottom + pad });
     let (w, h) = (tw + 2 * pad, th + 2 * pad);
     let old = PV.take();

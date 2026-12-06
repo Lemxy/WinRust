@@ -114,6 +114,7 @@ pub(crate) unsafe fn update(main: HWND) {
 
 pub(crate) unsafe fn invalidate() {
     for (w, _) in bars() {
+        apply_opacity(w);
         InvalidateRect(w, null(), 0);
     }
 }
@@ -143,23 +144,56 @@ fn row(w: i32, n: i32, gap: i32, max: i32, side: i32, left: bool) -> (i32, i32) 
 }
 
 fn clock_w() -> i32 {
-    sc(96)
+    if crate::opt(Opt::SecondNoClock) != 0 { 0 } else { crate::clock_w().max(sc(96)) }
 }
 
-unsafe fn geometry(width: i32) -> (i32, i32, i32) {
-    let n = BTNS.with_borrow(|b| b.len()) as i32;
-    let (x0, bw) = row(width, n, sc(4), sc(44), clock_w(), i18n::style::align_left());
+unsafe fn bar_monitor(hwnd: HWND) -> Option<HMONITOR> {
+    bars().into_iter().find(|(w, _)| *w == hwnd).map(|(_, m)| {
+        let r = rect(m);
+        MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)
+    })
+}
+
+/// `(index into BTNS, windows shown on this monitor)` for `hwnd`.
+/// When `SecondMonOnly` is on, Start (0) and pinned apps stay visible while unpinned apps appear only if they have a window here.
+unsafe fn visible_buttons(hwnd: HWND) -> Vec<(usize, Vec<HWND>)> {
+    let filter_mon = if crate::opt(Opt::SecondMonOnly) != 0 { bar_monitor(hwnd) } else { None };
+    BTNS.with_borrow(|btns| {
+        btns.iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                if i == 0 {
+                    return Some((0, Vec::new()));
+                }
+                let wins: Vec<HWND> = match filter_mon {
+                    Some(hm) => b.wins.iter().copied().filter(|&w| MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == hm).collect(),
+                    None => b.wins.clone(),
+                };
+                if filter_mon.is_some() && b.pin.is_none() && wins.is_empty() {
+                    None
+                } else {
+                    Some((i, wins))
+                }
+            })
+            .collect()
+    })
+}
+
+unsafe fn geometry(hwnd: HWND, width: i32) -> (i32, i32, i32) {
+    let n = visible_buttons(hwnd).len() as i32;
+    let (x0, bw) = row(width, n, sc(4), sc(44), clock_w().max(sc(8)), i18n::style::align_left());
     (x0, bw, n)
 }
 
-/// CLOCK, a button index (0 = Start) or NONE.
+/// CLOCK, a slot index into `visible_buttons(w)` (0 = Start) or NONE.
 unsafe fn hit(w: HWND, x: i32) -> i32 {
     let mut r: RECT = zeroed();
     GetClientRect(w, &mut r);
-    if x >= r.right - clock_w() {
+    let cw = clock_w();
+    if cw > 0 && x >= r.right - cw {
         return CLOCK;
     }
-    let (x0, bw, n) = geometry(r.right);
+    let (x0, bw, n) = geometry(w, r.right);
     let (d, step) = (x - x0, bw + sc(4));
     if d < 0 || d % step >= bw || d / step >= n { NONE } else { d / step }
 }
@@ -182,21 +216,24 @@ unsafe fn paint(hwnd: HWND) {
     let mid = (top + bot) / 2;
     let hot = if HOT.get().0 == hwnd { HOT.get().1 } else { NONE };
     let fg = GetForegroundWindow();
-    let (x0, bw, _) = geometry(cr.right);
+    let vis = visible_buttons(hwnd);
+    let cw = clock_w();
+    let (x0, bw) = row(cr.right, vis.len() as i32, sc(4), sc(44), cw.max(sc(8)), i18n::style::align_left());
     BTNS.with_borrow(|btns| {
-        for (i, b) in btns.iter().enumerate() {
-            let x = x0 + i as i32 * (bw + sc(4));
+        for (slot, (bi, wins)) in vis.iter().enumerate() {
+            let b = &btns[*bi];
+            let x = x0 + slot as i32 * (bw + sc(4));
             let r = RECT { left: x, top, right: x + bw, bottom: bot };
-            let act = b.wins.contains(&fg);
-            let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w)));
+            let act = wins.contains(&fg);
+            let att = !act && FLASH.with_borrow(|f| wins.iter().any(|w| f.contains(w)));
             if att {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             } else if act {
                 fill(dc, r, mix(pal().active, pal().accent, 0.12), sc(8));
-            } else if hot == i as i32 {
+            } else if hot == slot as i32 {
                 fill(dc, r, pal().hover, sc(8));
             }
-            if i == 0 {
+            if *bi == 0 {
                 let (t, g, cx) = (sc(8), sc(1).max(1), (r.left + r.right) / 2);
                 for (dx, dy) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
                     let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
@@ -208,27 +245,33 @@ unsafe fn paint(hwnd: HWND) {
                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
                 None => b.icon,
             };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
+            let ic = if ic.is_null() { wins.first().or_else(|| b.wins.first()).map_or(ic, |&w| icon_of(w)) } else { ic };
             let isz = icon_px().min(bw - sc(6));
             if !ic.is_null() {
                 DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2), ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
-            if !b.wins.is_empty() {
-                let pw = if act { sc(18) } else { sc(6) };
-                fill(dc, RECT { left: x + (bw - pw) / 2, top: bot - sc(4), right: x + (bw + pw) / 2, bottom: bot - sc(1) }, if act || att { pal().accent } else { pal().dim }, sc(3));
+            if !wins.is_empty() {
+                let col = if act || att { pal().accent } else { pal().dim };
+                paint_indicator_h(dc, x, bw, bot, if act { 1.0 } else { 0.0 }, col, wins.len() > 1);
             }
         }
     });
 
-    let cb = RECT { left: cr.right - clock_w(), top, right: cr.right - sc(6), bottom: bot };
-    if hot == CLOCK {
-        fill(dc, cb, pal().hover, sc(8));
+    if cw > 0 {
+        let cb = RECT { left: cr.right - cw, top, right: cr.right - sc(6), bottom: bot };
+        if hot == CLOCK {
+            fill(dc, cb, pal().hover, sc(8));
+        }
+        let (tm, dt) = clock_texts();
+        SelectObject(dc, f_bold);
+        if dt.is_empty() {
+            text(dc, &tm, cb, pal().text, DT_CENTER);
+        } else {
+            text(dc, &tm, RECT { bottom: mid + sc(1), ..cb }, pal().text, DT_CENTER);
+            SelectObject(dc, f_small);
+            text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+        }
     }
-    let (tm, dt) = clock_texts();
-    SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { bottom: mid + sc(1), ..cb }, pal().text, DT_CENTER);
-    SelectObject(dc, f_small);
-    text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
 
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
@@ -251,7 +294,8 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
         CLOCK if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Cal),
         0 if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Start),
         1.. => {
-            let wins = BTNS.with_borrow(|b| b.get(i as usize).map(|b| b.wins.clone())).unwrap_or_default();
+            let vis = visible_buttons(hwnd);
+            let Some((bi, wins)) = vis.get(i as usize).cloned() else { return };
             let at = wins.iter().position(|&w| w == GetForegroundWindow());
             match msg {
                 // several windows: the next one each click (the list menu belongs to the primary bar)
@@ -262,8 +306,17 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
                     }
                     SetForegroundWindow(w);
                 }
-                WM_LBUTTONDOWN => click(i, true, false),
-                WM_MBUTTONDOWN => click(i, false, true),
+                WM_LBUTTONDOWN if wins.len() == 1 => {
+                    let w = wins[0];
+                    if w == GetForegroundWindow() && IsIconic(w) == 0 {
+                        note_minimize(w);
+                        ShowWindow(w, SW_MINIMIZE);
+                    } else {
+                        bring(w);
+                    }
+                }
+                WM_LBUTTONDOWN => click(bi as i32, true, false),
+                WM_MBUTTONDOWN => click(bi as i32, false, true),
                 _ => {}
             }
         }

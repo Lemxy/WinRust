@@ -57,7 +57,25 @@ pub unsafe fn on_update(bar: HWND) {
     }
 }
 
-unsafe fn set_text(bar: HWND, s: &str) -> bool {
+pub(crate) unsafe fn get_text(bar: HWND) -> Option<String> {
+    if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 || OpenClipboard(bar) == 0 {
+        return None;
+    }
+    let h = GetClipboardData(CF_UNICODETEXT);
+    let mut s = None;
+    if !h.is_null() {
+        let p = GlobalLock(h as _) as *const u16;
+        if !p.is_null() {
+            let n = (0..GlobalSize(h as _) / 2).take_while(|&i| *p.add(i) != 0).count();
+            s = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+            GlobalUnlock(h as _);
+        }
+    }
+    CloseClipboard();
+    s
+}
+
+pub(crate) unsafe fn set_text(bar: HWND, s: &str) -> bool {
     let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
     let g = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
     if g.is_null() {
