@@ -1,5 +1,6 @@
 //! topbar: lang (split out of main.rs; shares its items through `super::*`).
 use super::*;
+use windows_sys::Win32::{System::SystemServices::LANG_CHINESE, UI::Input::Ime::{IME_CMODE_NATIVE, ImmGetDefaultIMEWnd}};
 
 /// Next keyboard layout for the app window. Posted to its focused control (that is where Chrome, Office... look for it);
 /// timer 7 checks it took and otherwise presses Win+Space, the system switcher (games, terminals ignore the message).
@@ -62,28 +63,64 @@ pub(crate) unsafe fn next_lang(bar: HWND, back: bool) {
     }
 }
 
+unsafe fn focused_window(tid: u32, fallback: HWND) -> HWND {
+    let mut gi: GUITHREADINFO = zeroed();
+    gi.cbSize = size_of::<GUITHREADINFO>() as u32;
+    if GetGUIThreadInfo(tid, &mut gi) != 0 && !gi.hwndFocus.is_null() { gi.hwndFocus } else { fallback }
+}
+
 /// Asks the app in front to switch to layout `next` (the bar's own thread cannot change another app's language).
 pub(crate) unsafe fn set_lang(bar: HWND, next: HKL) {
     let w = app_window();
     let tid = GetWindowThreadProcessId(w, null_mut());
     let cur = GetKeyboardLayout(tid);
-    let mut gi: GUITHREADINFO = zeroed();
-    gi.cbSize = size_of::<GUITHREADINFO>() as u32;
-    let target = if GetGUIThreadInfo(tid, &mut gi) != 0 && !gi.hwndFocus.is_null() { gi.hwndFocus } else { w };
+    let target = focused_window(tid, w);
     PostMessageW(target, WM_INPUTLANGCHANGEREQUEST, 0, next as isize);
     LANG_TRY.set((tid, cur as usize, next as usize));
     SetTimer(bar, 7, 250, None);
 }
 
+const IMC_GETCONVERSIONMODE: WPARAM = 1;
+const IMC_GETOPENSTATUS: WPARAM = 5;
+
+fn chinese_mode(query: impl Fn(WPARAM) -> Option<usize>) -> Option<&'static str> {
+    if query(IMC_GETOPENSTATUS)? == 0 {
+        return Some("英");
+    }
+    let conversion = query(IMC_GETCONVERSIONMODE)?;
+    Some(if conversion & IME_CMODE_NATIVE as usize != 0 { "中" } else { "英" })
+}
+
 pub(crate) unsafe fn lang_name() -> String {
-    let tid = GetWindowThreadProcessId(app_window(), null_mut());
-    let id = GetKeyboardLayout(tid) as usize as u32 & 0xffff;
-    let mut b = [0u16; 16];
-    let n = GetLocaleInfoW(id, 3, b.as_mut_ptr(), 16).max(1) as usize - 1; // LOCALE_SABBREVLANGNAME
-    let s = String::from_utf16_lossy(&b[..n]).to_uppercase();
-    if s == "ENU" { "ENG".into() } else { s }
+    let focus = focused_window(0, app_window()); // thread 0 follows the foreground input queue, including Start search
+    let layout = GetKeyboardLayout(GetWindowThreadProcessId(focus, null_mut()));
+    if layout as usize & 0x3ff == LANG_CHINESE as usize { // PRIMARYLANGID
+        let ime = ImmGetDefaultIMEWnd(focus);
+        let query = |command| {
+            let mut reply = 0;
+            (SendMessageTimeoutW(ime, WM_IME_CONTROL, command, 0, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 50, &mut reply) != 0).then_some(reply)
+        };
+        if !ime.is_null() && let Some(label) = chinese_mode(query) {
+            return label.into();
+        }
+    }
+    layout_names(layout).1
 }
 
 thread_local! {
+    pub(crate) static LANG_LABEL: RefCell<String> = const { RefCell::new(String::new()) };
     pub(crate) static SIG: Cell<(u64, u32)> = const { Cell::new((0, 0)) }; // (hash of the last painted state, ticks since the last repaint)
+}
+
+#[test]
+fn chinese_ime_mode_follows_conversion() {
+    let label = |open, conversion| chinese_mode(|command| match command {
+        IMC_GETOPENSTATUS => Some(open),
+        IMC_GETCONVERSIONMODE => conversion,
+        _ => unreachable!(),
+    });
+    assert_eq!(label(1, Some(0x401)), Some("中"));
+    assert_eq!(label(1, Some(0x400)), Some("英"));
+    assert_eq!(label(0, None), Some("英"));
+    assert_eq!(label(1, None), None);
 }
