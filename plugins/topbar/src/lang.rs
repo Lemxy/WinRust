@@ -73,7 +73,7 @@ unsafe fn focused_window(tid: u32, fallback: HWND) -> HWND {
 unsafe fn lang_target() -> HWND {
     let app = app_window();
     // Our text panels take input, other popups only host menus: they keep showing the app they act on.
-    let tid = if !own_foreground() || fly::has_text_input() { 0 } else { GetWindowThreadProcessId(app, null_mut()) };
+    let tid = if !own_foreground() || fly::has_text_input() || run::dialog_open() { 0 } else { GetWindowThreadProcessId(app, null_mut()) };
     focused_window(tid, app)
 }
 
@@ -123,17 +123,16 @@ fn chinese_mode(query: impl Fn(WPARAM) -> Option<usize>) -> Option<&'static str>
         return Some("英");
     }
     let conversion = query(IMC_GETCONVERSIONMODE)?;
-    Some(if conversion & IME_CMODE_NATIVE as usize != 0 { "中" } else { "英" })
+    (conversion != 0).then_some(if conversion & IME_CMODE_NATIVE as usize != 0 { "中" } else { "英" })
 }
 
 unsafe fn lang_name(target: HWND, layout: HKL) -> Option<String> {
     if layout as usize & 0x3ff == LANG_CHINESE as usize { // PRIMARYLANGID
         let ime = ImmGetDefaultIMEWnd(target);
-        let query = |command| {
+        if !ime.is_null() && let Some(label) = chinese_mode(|command| {
             let mut reply = 0;
             (SendMessageTimeoutW(ime, WM_IME_CONTROL, command, 0, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 50, &mut reply) != 0).then_some(reply)
-        };
-        if !ime.is_null() && let Some(label) = chinese_mode(query) {
+        }) {
             return Some(label.into());
         }
         return None;
