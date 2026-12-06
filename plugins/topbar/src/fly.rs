@@ -958,13 +958,16 @@ pub struct MItem {
 }
 
 impl MItem {
+    #[allow(dead_code)]
     pub fn head(label: impl Into<String>) -> Self {
         MItem { head: true, ..MItem::new(label) }
     }
+    #[allow(dead_code)]
     pub fn beta(mut self, on: bool) -> Self {
         self.beta = on;
         self
     }
+    #[allow(dead_code)]
     pub fn swatch(mut self, c: u32) -> Self {
         self.swatch = c;
         self
