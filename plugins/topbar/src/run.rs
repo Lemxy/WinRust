@@ -3,7 +3,6 @@ use super::*;
 
 static TILE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // LWin 1, RWin 2, from every event the hook sees
-static RUN_DIALOG: AtomicBool = AtomicBool::new(false);
 
 /// The Win keys Windows still holds down although their release already went by.
 fn stuck_win(seen: u8, system: u8) -> u8 {
@@ -13,19 +12,13 @@ fn stuck_win(seen: u8, system: u8) -> u8 {
 /// The Windows "Run" box. `rundll32 shell32.dll,#61` cannot do it: ordinal 61 is RunFileDlg(hwnd, icon, dir, title,
 /// prompt, flags) and rundll32 passes other arguments. Its own thread: the box runs a modal loop until closed.
 pub(crate) fn run_dialog() {
-    RUN_DIALOG.store(true, Relaxed);
     std::thread::spawn(|| unsafe {
         let sh = LoadLibraryW(wide("shell32.dll").as_ptr());
         if let Some(f) = GetProcAddress(sh, 61 as *const u8) {
             type RunFileDlg = unsafe extern "system" fn(HWND, HICON, *const u16, *const u16, *const u16, u32);
-            std::mem::transmute::<windows_sys::Win32::Foundation::FARPROC, RunFileDlg>(Some(f))(null_mut(), null_mut(), null(), null(), null(), 0);
+            std::mem::transmute::<_, RunFileDlg>(f)(null_mut(), null_mut(), null(), null(), null(), 0);
         }
-        RUN_DIALOG.store(false, Relaxed);
     });
-}
-
-pub(crate) fn dialog_open() -> bool {
-    RUN_DIALOG.load(Relaxed)
 }
 
 /// Win+R and the Start menu's "Run": rs-launcher's own Run mode when it runs (history, folder completion, the WinRust

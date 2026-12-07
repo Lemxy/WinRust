@@ -1,7 +1,7 @@
 //! topbar: lang (split out of main.rs; shares its items through `super::*`).
 use super::*;
 use std::sync::mpsc;
-use windows_sys::Win32::{System::SystemServices::LANG_CHINESE, UI::Input::Ime::{IME_CMODE_NATIVE, ImmGetDefaultIMEWnd}};
+use windows_sys::Win32::{System::{SystemServices::LANG_CHINESE, Threading::GetCurrentThreadId}, UI::Input::Ime::{IME_CMODE_NATIVE, ImmGetDefaultIMEWnd}};
 
 /// Next keyboard layout for the app window. Posted to its focused control (that is where Chrome, Office... look for it);
 /// timer 7 checks it took and otherwise presses Win+Space, the system switcher (games, terminals ignore the message).
@@ -72,13 +72,11 @@ unsafe fn focused_window(tid: u32, fallback: HWND) -> HWND {
 
 unsafe fn lang_target() -> HWND {
     let app = app_window();
-    // Our text panels take input, other popups only host menus: they keep showing the app they act on.
-    let tid = if !own_foreground() || fly::has_text_input() || run::dialog_open() { 0 } else { GetWindowThreadProcessId(app, null_mut()) };
+    let mut pid = 0;
+    let thread = GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+    // The native Run dialog has its own thread; menus on the bar thread keep the app's input state.
+    let tid = if pid != std::process::id() || thread != GetCurrentThreadId() || fly::has_text_input() { 0 } else { GetWindowThreadProcessId(app, null_mut()) };
     focused_window(tid, app)
-}
-
-fn same_language_source(source: (isize, isize), target: isize, layout: isize) -> bool {
-    source == (target, layout)
 }
 
 fn update_language_label(result: &(isize, isize, Option<String>)) -> bool {
@@ -92,13 +90,13 @@ fn update_language_label(result: &(isize, isize, Option<String>)) -> bool {
             LANG_LABEL.set(label.clone());
             true
         }
-        None if LANG_SOURCE.get().is_some_and(|shown| same_language_source(shown, result.0, result.1)) => false,
+        None if LANG_SOURCE.get() == Some(source) => false,
         None => {
             LANG_SOURCE.set(None);
-            if LANG_LABEL.with_borrow(String::is_empty) {
+            if LANG_LABEL.with_borrow(|shown| shown == "—") {
                 return false;
             }
-            LANG_LABEL.set(String::new());
+            LANG_LABEL.set("—".into());
             true
         }
     }
@@ -123,7 +121,7 @@ fn chinese_mode(query: impl Fn(WPARAM) -> Option<usize>) -> Option<&'static str>
         return Some("英");
     }
     let conversion = query(IMC_GETCONVERSIONMODE)?;
-    (conversion != 0).then_some(if conversion & IME_CMODE_NATIVE as usize != 0 { "中" } else { "英" })
+    Some(if conversion & IME_CMODE_NATIVE as usize != 0 { "中" } else { "英" })
 }
 
 unsafe fn lang_name(target: HWND, layout: HKL) -> Option<String> {
@@ -183,7 +181,7 @@ pub(crate) unsafe fn lang_ready(bar: HWND) {
     let target = lang_target();
     let layout = GetKeyboardLayout(GetWindowThreadProcessId(target, null_mut()));
     let source = (result.0, result.1);
-    if !same_language_source(source, target as isize, layout as isize) {
+    if source != (target as isize, layout as isize) {
         refresh_lang();
         return;
     }
@@ -207,6 +205,7 @@ fn chinese_ime_mode_follows_conversion() {
     });
     assert_eq!(label(1, Some(0x401)), Some("中"));
     assert_eq!(label(1, Some(0x400)), Some("英"));
+    assert_eq!(label(1, Some(0)), Some("英"));
     assert_eq!(label(0, None), Some("英"));
     assert_eq!(label(1, None), None);
 }
@@ -218,9 +217,10 @@ fn language_label_keeps_only_its_source_on_timeout() {
     assert!(!update_language_label(&(1, 42, None)));
     assert_eq!(LANG_LABEL.with_borrow(|shown| shown.clone()), "中");
     assert!(update_language_label(&(2, 42, None)));
-    assert!(LANG_LABEL.with_borrow(String::is_empty));
+    assert_eq!(LANG_LABEL.with_borrow(|shown| shown.clone()), "—");
     assert_eq!(LANG_SOURCE.get(), None);
+    assert!(!update_language_label(&(2, 42, None)));
     assert!(update_language_label(&(1, 43, Some("英".into()))));
     assert!(update_language_label(&(1, 42, None)));
-    assert!(LANG_LABEL.with_borrow(String::is_empty));
+    assert_eq!(LANG_LABEL.with_borrow(|shown| shown.clone()), "—");
 }
