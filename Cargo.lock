@@ -460,6 +460,7 @@ dependencies = [
  "ed25519-dalek",
  "embed-resource",
  "sha2",
+ "windows",
  "windows-sys",
  "winrust-common",
 ]
@@ -557,6 +558,7 @@ dependencies = [
  "embed-resource",
  "sevenz-rust2",
  "windows",
+ "windows-collections",
  "windows-core",
  "windows-sys",
  "winrust-common",

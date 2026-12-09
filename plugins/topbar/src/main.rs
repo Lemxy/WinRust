@@ -171,6 +171,7 @@ const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (w
 const WIN_V: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (our clipboard history, #171)
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (it handles PrtSc itself then); refreshed by the bar
+static NATIVE_LANG_SWITCHER_UP: AtomicBool = AtomicBool::new(true); // Explorer can handle Win+Space even without its taskbar
 
 struct Pin {
     lnk: Vec<u16>,
@@ -312,7 +313,6 @@ thread_local! {
     static EXP_TRAY: Cell<HWND> = const { Cell::new(null_mut()) }; // explorer's taskbar we registered with
     static FLASH: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // windows asking for attention (FlashWindowEx) until activated (#129)
     static APP_FG: Cell<HWND> = const { Cell::new(null_mut()) }; // last foreground window that is not ours: the language button acts on it
-    static LANG_TRY: Cell<(u32, usize, usize)> = const { Cell::new((0, 0, 0)) }; // (thread, layout before, layout asked for) of the last switch, checked by timer 7
     static BAR_WORK: Cell<(i32, i32, i32, i32)> = const { Cell::new((-1, -1, -1, -1)) }; // last work area reserved by place()
 }
 
@@ -1674,6 +1674,7 @@ fn refresh_status() {
         BAT.set(if ok { (p.BatteryLifePercent as i32, p.ACLineStatus == 1) } else { (-1, false) });
         read_volume();
         let up = !find_other("Shell_TrayWnd").is_null();
+        NATIVE_LANG_SWITCHER_UP.store(native_language_switcher_available(up), Relaxed);
         if EXPLORER_UP.swap(up, Relaxed) && !up {
             place(BAR.load(Relaxed) as HWND); // Explorer (started for Settings) is gone and took the reserved strip with it
             // icons that apps put into Explorer's (hidden) tray went with it: ask every app to register again, now with us.
@@ -3798,22 +3799,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp == 6 => hide_tip(hwnd), // the volume readout after a wheel turn
         WM_TIMER if wp == 3 => fs_update(hwnd),
-        WM_TIMER if wp == 7 => {
-            KillTimer(hwnd, 7);
-            let (tid, before, next) = LANG_TRY.get();
-            if GetKeyboardLayout(tid) as usize == before && !EXPLORER_UP.load(Relaxed) {
-                // no explorer, so no system switcher to fall back on: ask the app's top-level window as well (some apps
-                // only listen there, not on the focused child)
-                PostMessageW(app_window(), WM_INPUTLANGCHANGEREQUEST, 0, next as isize);
-            } else if GetKeyboardLayout(tid) as usize == before {
-                let w = app_window();
-                if GetForegroundWindow() != w {
-                    force_fg(w); // Win+Space switches the window in front: put the app back there first
-                }
-                keys(&[VK_LWIN, VK_SPACE]); // the app ignored the request: the system switcher always works (with explorer)
-            }
-            InvalidateRect(hwnd, null(), 0); // the label shows the new language right away
-        }
+        WM_TIMER if wp == LANG_SWITCH_TIMER => check_lang_switch(hwnd),
         WM_TIMER if wp == 4 => {
             InvalidateRect(hwnd, null(), 0);
         }

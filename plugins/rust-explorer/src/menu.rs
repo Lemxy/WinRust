@@ -1,7 +1,7 @@
 //! The folder's own menu, painted in the window's palette (glyph, label, check mark, submenus) instead of the grey system one.
 //! Each owner-drawn item starts with an MSAAMENUINFO, so screen readers still read its label.
 #![allow(unsafe_op_in_unsafe_fn)]
-use crate::ui::{fill, font, pal, sc, text, ui_face};
+use crate::ui::{fill, font, has_icon, pal, sc, text, ui_face};
 use std::cell::RefCell;
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::{Controls::*, WindowsAndMessaging::*}};
 
@@ -51,15 +51,19 @@ pub unsafe fn submenu(m: HMENU, glyph: &'static str, label: &str, sub: HMENU) {
 
 /// Shows the menu at the pointer and returns the picked id (0: none). Destroys the menu.
 pub unsafe fn track(h: HWND, m: HMENU) -> i32 {
+    let mut pt: POINT = std::mem::zeroed();
+    GetCursorPos(&mut pt);
+    track_at(h, m, pt, TPM_LEFTALIGN)
+}
+
+pub unsafe fn track_at(h: HWND, m: HMENU, pt: POINT, align: u32) -> i32 {
     let bg = CreateSolidBrush(pal().bg);
     let mut info: MENUINFO = std::mem::zeroed();
     info.cbSize = size_of::<MENUINFO>() as u32;
     info.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS;
     info.hbrBack = bg;
     SetMenuInfo(m, &info);
-    let mut pt: POINT = std::mem::zeroed();
-    GetCursorPos(&mut pt);
-    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, std::ptr::null());
+    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, pt.x, pt.y, 0, h, std::ptr::null());
     DestroyMenu(m);
     DeleteObject(bg as _);
     ITEMS.with_borrow_mut(|v| v.clear());
@@ -110,15 +114,17 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
     SetBkMode(dc, TRANSPARENT as i32);
     let (f_txt, f_glyph) = (font(14, 400, ui_face()) as HFONT, font(15, 400, winrust_common::style::icon_face()) as HFONT);
     let old = SelectObject(dc, f_glyph as _);
-    text(dc, e.glyph, RECT { left: r.left + sc(12), right: r.left + sc(36), ..r }, pal().dim, DT_CENTER);
-    let right = RECT { left: r.right - sc(32), right: r.right - sc(8), ..r };
-    if e.checked {
-        text(dc, "\u{E73E}", right, pal().accent, DT_CENTER);
-    }
-    if e.sub {
-        text(dc, "\u{E76C}", right, pal().dim, DT_CENTER);
+    if has_icon(dc, e.glyph) {
+        text(dc, e.glyph, RECT { left: r.left + sc(12), right: r.left + sc(36), ..r }, pal().dim, DT_CENTER);
     }
     SelectObject(dc, f_txt as _);
+    let right = RECT { left: r.right - sc(32), right: r.right - sc(8), ..r };
+    if e.checked {
+        text(dc, "✓", right, pal().accent, DT_CENTER);
+    }
+    if e.sub {
+        text(dc, "›", right, pal().dim, DT_CENTER);
+    }
     let label = String::from_utf16_lossy(&e.label[..e.msaa_len as usize]);
     text(dc, &label, RECT { left: r.left + sc(44), right: r.right - sc(30), ..r }, pal().text, DT_LEFT);
     SelectObject(dc, old);

@@ -74,9 +74,16 @@ struct Plugin {
     installed: fn() -> bool,
     actions: Option<(fn() -> Result<(), String>, fn() -> Result<(), String>)>, // (install, uninstall); None = stub
     settings: bool, // shows a gear button that opens the plugin's settings panel
-    bulk: bool, // visible in the window and eligible for bulk install; false = command line only
+    bulk: bool, // eligible for bulk install and shown in the main component list
     glyph: &'static str, // Segoe MDL2 Assets icon
 }
+
+impl Plugin {
+    fn label(&self) -> &'static str {
+        if self.name == "rust-explorer-app" { FILES_LABEL } else { self.name }
+    }
+}
+
 const PLUGINS: &[Plugin] = &[
     Plugin {
         name: "rust-search",
@@ -122,7 +129,7 @@ const PLUGINS: &[Plugin] = &[
         name: "wiztree",
         desc: Tr("Анализ диска: карта занятого места (treemap) по MFT за секунды. Ярлык «WinRust Disk» в меню Пуск, запускается от администратора.", "Disk analysis: a treemap of used space from the MFT in seconds. A 'WinRust Disk' shortcut in the Start menu, runs as administrator.", "ディスク分析: MFT から使用領域のツリーマップを数秒で表示します。スタート メニューに「WinRust Disk」のショートカットが作られ、管理者として実行されます。", "Análise de disco: um treemap do espaço usado, a partir da MFT, em segundos. Um atalho 'WinRust Disk' no menu Iniciar, executado como administrador.", "磁盘分析：几秒内从 MFT 画出已用空间的矩形树图。开始菜单里有「WinRust Disk」快捷方式，以管理员身份运行。"),
         warn: Tr("Ничего системного не меняется: файл в Program Files и ярлык в меню Пуск.", "Nothing in the system is changed: a file in Program Files and a Start menu shortcut.", "システムは何も変更されません: Program Files 内のファイルとスタート メニューのショートカットのみです。", "Nada no sistema é alterado: um arquivo em Program Files e um atalho no menu Iniciar.", "不更改系统里的任何东西：只在 Program Files 里放一个文件，并建一个开始菜单快捷方式。"),
-        installed: || wz_dir().join("wiztree.exe").is_file(),
+        installed: || wz_path().is_file(),
         actions: Some((wz_install, wz_uninstall)),
         settings: false,
         bulk: true,
@@ -150,12 +157,12 @@ const PLUGINS: &[Plugin] = &[
     },
     Plugin {
         name: "rust-explorer-app",
-        desc: Tr("Только файловый менеджер rust-explorer: ярлык «WinRust Explorer» в меню Пуск рядом с обычной панелью задач Windows. Проводник не заменяется, topbar не нужен.", "Just the rust-explorer file manager: a 'WinRust Explorer' Start menu shortcut next to the regular Windows taskbar. Explorer is not replaced, topbar is not needed.", "ファイル マネージャー rust-explorer のみ: 通常の Windows タスク バーと一緒に使える「WinRust Explorer」のスタート メニュー ショートカットです。エクスプローラーは置き換えず、topbar も不要です。", "Só o gerenciador de arquivos rust-explorer: um atalho 'WinRust Explorer' no menu Iniciar, ao lado da barra de tarefas normal do Windows. O Explorer não é substituído e o topbar não é necessário.", "仅安装 rust-explorer 文件管理器：在开始菜单中添加「WinRust Explorer」快捷方式，与常规 Windows 任务栏一起使用。不替换资源管理器，也不需要 topbar。"),
+        desc: Tr("Файловый менеджер с вкладками, поиском и боковой панелью папок. Открывается из меню Пуск.", "File manager with tabs, search and a folder sidebar. Open it from Start.", "タブ、検索、フォルダーのサイドバーを備えたファイル マネージャー。スタート メニューから開けます。", "Gerenciador de arquivos com abas, pesquisa e barra lateral de pastas. Abra-o pelo menu Iniciar.", "带有标签页、搜索和文件夹侧栏的文件管理器。可从开始菜单打开。"),
         warn: Tr("Ничего системного не меняется: файл в Program Files и ярлык в меню Пуск.", "Nothing in the system changes: a file in Program Files and a Start menu shortcut.", "システムは何も変更しません: Program Files のファイルとスタート メニューのショートカットだけです。", "Nada no sistema muda: um arquivo em Arquivos de Programas e um atalho no menu Iniciar.", "不更改任何系统设置：仅在 Program Files 中放置文件并添加开始菜单快捷方式。"),
         installed: || files_dir().join(FILES_EXE).is_file(),
         actions: Some((files_install, files_uninstall)),
         settings: false,
-        bulk: false, // an extra: never part of "express" or "install everything"
+        bulk: true,
         glyph: "\u{E8B7}", // folder
     },
     Plugin {

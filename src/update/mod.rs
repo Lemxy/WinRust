@@ -38,7 +38,8 @@ fn targets(name: &str) -> Vec<PathBuf> {
         "topbar.exe" | "reshell.exe" => vec![bar_dir().join(name)],
         "rust-explorer.exe" => vec![rx_dir().join(name), files_dir().join(FILES_EXE)],
         "rs-shell.exe" => vec![rx_dir().join(name)],
-        "wiztree.exe" | "photoview.exe" | "rust-settings.exe" | "purge.exe" => vec![pf.join(name.trim_end_matches(".exe")).join(name)],
+        i18n::DISK_TOOL_EXE => vec![wz_path()],
+        "photoview.exe" | "rust-settings.exe" | "purge.exe" => vec![pf.join(name.trim_end_matches(".exe")).join(name)],
         _ => vec![],
     }
 }
@@ -152,7 +153,13 @@ fn check(work: &Path) -> Result<String, String> {
     // overwrite a local build of the same version.
     let new_v = ver(&m.version).ok_or("manifest version is not like v1.2.3")?;
     let vfile = home().join("version.txt");
-    if let Some(cur) = fs::read_to_string(&vfile).ok().and_then(|s| ver(s.trim())) {
+    let mut installed_version = fs::read_to_string(&vfile).ok().and_then(|s| ver(s.trim()));
+    let running_copy = env::current_exe().ok().and_then(|p| p.canonicalize().ok()).zip(self_exe().canonicalize().ok());
+    if running_copy.is_some_and(|(running, installed)| running == installed) {
+        // A fresh install can run its updater before there is a version file.
+        installed_version = installed_version.max(ver(current()));
+    }
+    if let Some(cur) = installed_version {
         if new_v < cur {
             return Err(tf!("{}: релиз старше установленного, отказ", "{}: older than the installed release, refused", ja: "{}: インストール済みのリリースより古いため拒否しました", pt: "{}: mais antiga que a versão instalada, recusada", zh: "{}：比已安装的版本旧，已拒绝", m.version));
         }

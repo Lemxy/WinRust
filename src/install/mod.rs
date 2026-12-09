@@ -45,7 +45,32 @@ pub(crate) fn start_lnk(name: &str) -> PathBuf {
 }
 
 pub(crate) fn shortcut(lnk: &Path, target: &Path, args: &str) -> Result<(), String> {
-    run("powershell", &["-NoProfile", "-Command", &format!("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Arguments='{args}'; $s.Save()", lnk.display(), target.display())])
+    use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
+    use windows::{
+        Win32::{
+            Foundation::RPC_E_CHANGED_MODE,
+            System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile},
+            UI::Shell::{IShellLinkW, ShellLink},
+        },
+        core::{Interface, PCWSTR},
+    };
+
+    if let Some(parent) = lnk.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let wide = |s: &OsStr| s.encode_wide().chain([0]).collect::<Vec<_>>();
+    let (lnk_path, target, args) = (wide(lnk.as_os_str()), wide(target.as_os_str()), wide(OsStr::new(args)));
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if init != RPC_E_CHANGED_MODE { init.ok().map_err(|e| e.to_string())?; }
+    let save = || unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(PCWSTR(target.as_ptr()))?;
+        link.SetArguments(PCWSTR(args.as_ptr()))?;
+        link.cast::<IPersistFile>()?.Save(PCWSTR(lnk_path.as_ptr()), true)
+    };
+    let result = save();
+    if init.is_ok() { unsafe { CoUninitialize() }; }
+    result.map_err(|e| format!("{}: {e}", lnk.display()))
 }
 
 pub(crate) fn log(s: &str) {

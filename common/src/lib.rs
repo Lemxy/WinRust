@@ -27,6 +27,10 @@ pub mod style;
 pub mod svc;
 pub mod wallpaper;
 
+/// WinRust Disk's private installation directory and executable name.
+pub const DISK_TOOL_DIR: &str = "winrust-disk";
+pub const DISK_TOOL_EXE: &str = "winrust-disk.exe";
+
 /// Console programs print the UI language, and Rust writes UTF-8: a console decodes those bytes with its output code page,
 /// which is 936 on a Chinese Windows, so every non-ASCII line would come out as noise. Switch this window's output code
 /// page to UTF-8. A pipe or a file is left alone: another program reads those bytes as UTF-8 anyway (rtaskmgr reads rs-du).
@@ -44,6 +48,10 @@ pub fn utf8_console() {
 /// The installed rust-explorer.
 pub fn file_manager() -> Option<PathBuf> {
     std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file())
+}
+
+pub fn standalone_file_manager() -> Option<PathBuf> {
+    std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"winrust-files\rs-files.exe")).filter(|p| p.is_file())
 }
 
 /// "Show in folder": opens `path`'s folder with the file selected in the installed rust-explorer, else in Windows Explorer.
