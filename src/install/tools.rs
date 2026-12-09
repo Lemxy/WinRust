@@ -3,8 +3,12 @@ use crate::*;
 
 // ---------- wiztree, photoview, debloat: small stand-alone tools, one exe each in its own Program Files folder ----------
 
-pub(crate) fn wz_dir() -> PathBuf {
-    program_files().join("wiztree")
+fn wz_dir() -> PathBuf {
+    program_files().join(i18n::DISK_TOOL_DIR)
+}
+
+pub(crate) fn wz_path() -> PathBuf {
+    wz_dir().join(i18n::DISK_TOOL_EXE)
 }
 
 pub(crate) fn pv_dir() -> PathBuf {
@@ -71,6 +75,7 @@ pub(crate) fn files_dir() -> PathBuf {
 }
 
 pub(crate) const FILES_EXE: &str = "rs-files.exe";
+pub(crate) const FILES_LABEL: &str = "WinRust Explorer";
 
 pub(crate) fn files_install() -> Result<(), String> {
     with_payload(&["rust-explorer.exe"], |d| {
@@ -78,22 +83,33 @@ pub(crate) fn files_install() -> Result<(), String> {
         fs::create_dir_all(files_dir()).map_err(|e| e.to_string())?;
         let dst = files_dir().join(FILES_EXE);
         put(&d.join("rust-explorer.exe"), &dst)?;
-        soft("WinRust Explorer", shortcut(&start_lnk("WinRust Explorer"), &dst, ""));
+        soft(FILES_LABEL, shortcut(&start_lnk(FILES_LABEL), &dst, ""));
         Ok(())
     })
 }
 
 pub(crate) fn files_uninstall() -> Result<(), String> {
-    tool_remove(FILES_EXE, &files_dir(), Some("WinRust Explorer"));
+    tool_remove(FILES_EXE, &files_dir(), Some(FILES_LABEL));
     Ok(())
 }
 
+const DISK_TOOL_SHORTCUT: &str = "WinRust Disk";
+
 pub(crate) fn wz_install() -> Result<(), String> {
-    tool_install("wiztree.exe", &wz_dir(), Some("WinRust Disk"))
+    tool_install(i18n::DISK_TOOL_EXE, &wz_dir(), Some(DISK_TOOL_SHORTCUT))
 }
 
 pub(crate) fn wz_uninstall() -> Result<(), String> {
-    tool_remove("wiztree.exe", &wz_dir(), Some("WinRust Disk"));
+    let dir = wz_dir();
+    let exe = dir.join(i18n::DISK_TOOL_EXE);
+    let _ = run("taskkill", &["/f", "/im", i18n::DISK_TOOL_EXE]);
+    match fs::remove_file(&exe) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", exe.display())),
+    }
+    let _ = fs::remove_file(start_lnk(DISK_TOOL_SHORTCUT));
+    let _ = fs::remove_dir(dir);
     Ok(())
 }
 

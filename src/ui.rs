@@ -370,7 +370,7 @@ unsafe fn note(ui: &Ui, fallback: &str) {
 }
 
 fn names(v: &[usize]) -> String {
-    v.iter().map(|&i| PLUGINS[i].name).collect::<Vec<_>>().join(", ")
+    v.iter().map(|&i| PLUGINS[i].label()).collect::<Vec<_>>().join(", ")
 }
 
 pub(crate) unsafe fn paint(hwnd: HWND) {
@@ -530,7 +530,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                 ui.shape([r[0], r[3] - hair, r[2], r[3]], 0.0, argb(rgb(48, 48, 48), 255));
                 check(&ui, [X0 + 8.0, mid - 9.0, X0 + 26.0, mid + 9.0], SELECTED[i].load(Relaxed), locked(i));
                 ui.text_in(p.glyph, [X0 + 32.0, mid - 10.0, X0 + 50.0, mid + 10.0], 14.0, 400, tile_color(p.name), DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
-                ui.text(p.name, [NAME_X, r[1], DESC_X - 34.0, r[3]], 13.5, 600, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                ui.text(p.label(), [NAME_X, r[1], DESC_X - 34.0, r[3]], 13.5, 600, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
                 if let Some((_, gb)) = gear.filter(|&(gi, _)| gi == i) {
                     ui.text_in("\u{E713}", gb, 14.0, 400, if hot(ID_GEAR) { TEXT } else { DIM }, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
                 }
@@ -595,7 +595,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                 ui.round([bar[0], bar[1], bar[0] + (bar[2] - bar[0]) * f, bar[3]], 1.0, ACCENT, ACCENT);
                 let (i, install) = steps[q];
                 let verb = if install { t!("Устанавливается", "Installing", ja: "インストール中", pt: "Instalando", zh: "正在安装") } else { t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除") };
-                (format!("{verb}: {}  ({} / {total})", PLUGINS[i].name, q + 1), Some(f))
+                (format!("{verb}: {}  ({} / {total})", PLUGINS[i].label(), q + 1), Some(f))
             };
             ui.text(&now_text, [X0, 160.0, X1 - 60.0, 182.0], 13.0, 400, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             if let Some(f) = frac {
@@ -609,7 +609,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                     _ => ("\u{E915}", rgb(90, 90, 90), t!("В очереди", "Queued", ja: "待機中", pt: "Na fila", zh: "已排队")),
                 };
                 ui.text_in(glyph, [X0, y, X0 + 18.0, y + 24.0], 11.0, 700, gc, DT_LEFT | DT_SINGLELINE | DT_VCENTER, icons);
-                ui.text(PLUGINS[i].name, [X0 + 26.0, y, X0 + 260.0, y + 24.0], 13.0, 400, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                ui.text(PLUGINS[i].label(), [X0 + 26.0, y, X0 + 260.0, y + 24.0], 13.0, 400, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
                 ui.text(word, [X0 + 260.0, y, X1, y + 24.0], 12.5, 400, DIM, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
             }
             let _ = n;

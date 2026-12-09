@@ -1,7 +1,7 @@
 //! A bigger picture next to the pointer while it rests on a picture or a video (#139), like QTTabBar.
 //! shortcut: a video shows its thumbnail frame, it does not play; playing needs Media Foundation.
 #![allow(unsafe_op_in_unsafe_fn)]
-use std::{cell::Cell, fs, os::windows::fs::MetadataExt, path::{Path, PathBuf}, ptr};
+use std::{cell::Cell, fs, path::{Path, PathBuf}, ptr};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -24,14 +24,15 @@ pub fn off_marker() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\no-hover-preview")
 }
 
-fn is_media(p: &Path) -> bool {
+pub(crate) fn is_media(p: &Path) -> bool {
     super::is_pic(p) || p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "mpg", "mpeg", "ts"].contains(&e.to_ascii_lowercase().as_str()))
 }
 
 /// Only a file that is really here: reading a cloud-only one would download it (#134).
-fn local_file(p: &Path) -> bool {
-    const REMOTE: u32 = 0x1000 | 0x0004_0000 | 0x0040_0000; // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
-    fs::metadata(p).is_ok_and(|m| m.is_file() && m.file_attributes() & REMOTE == 0)
+pub(crate) fn local_file(p: &Path) -> bool {
+    super::locations::local_drive(p)
+        && fs::symlink_metadata(p).is_ok_and(|m| super::contents::available(&m) && !m.file_type().is_symlink())
+        && super::contents::trusted(p)
 }
 
 /// Top left of a w x h popup at the pointer: below right of it, on the other side where the work area ends.
@@ -82,7 +83,7 @@ unsafe fn ask(list: HWND) {
     if row < 0 || row == ROW.get() || off_marker().exists() || GetForegroundWindow() != GetAncestor(list, GA_ROOT) {
         return;
     }
-    let path = super::ST.with(|c| c.try_borrow().ok().and_then(|st| st.rows.get(row as usize).filter(|r| !r.hdr && !r.dir).map(|r| st.dir.join(&r.name))));
+    let path = super::ST.with(|c| c.try_borrow().ok().and_then(|st| st.rows.get(row as usize).filter(|r| !r.hdr && !r.dir).map(|r| super::locations::row_path(&st.dir, &r.name))));
     hide();
     let Some(path) = path.filter(|p| is_media(p)) else { return };
     ROW.set(row);

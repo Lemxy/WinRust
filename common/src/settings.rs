@@ -1,7 +1,7 @@
 //! Opens a Settings page (`ms-settings:...`). Settings is a Store app: it opens only while Explorer is the shell (activation
 //! fails with 0x80040900 otherwise, also with a shell window of our own registered). So with rust-explorer in place of Explorer:
-//! start Explorer for as long as Settings is open, then end it again, which keeps the RAM saving. Done on a background thread:
-//! it waits for processes, a hook or UI thread must not. Shared by Win+I (reshell) and the topbar's menus.
+//! start Explorer for as long as Settings is open, then end it again, which keeps the RAM saving. The handoff waits for
+//! processes, so it runs off the UI thread in a process that can outlive the replacement desktop.
 use crate::proc;
 use std::{os::windows::process::CommandExt, process::{Command, Stdio}, thread::sleep, time::Duration};
 use windows_sys::Win32::{
@@ -193,7 +193,8 @@ pub fn explorer_lent() -> bool {
     true
 }
 
-fn run(uri: &str) {
+/// Opens Windows Settings and waits for any temporary shell handoff to finish.
+pub fn open_windows(uri: &str) {
     kill_stale();
     let mut started = false;
     let mut lent = std::ptr::null_mut();
@@ -281,15 +282,21 @@ fn own_exe() -> Option<std::path::PathBuf> {
     exe.is_file().then_some(exe)
 }
 
-/// A second call while the first still waits is harmless.
+/// Returns whether the bundled Settings app was started for this page.
+pub fn try_open_winrust(uri: &str) -> bool {
+    let (Some(page), Some(exe)) = (own_page(uri), own_exe()) else {
+        return false;
+    };
+    Command::new(exe).arg(page).stdin(Stdio::null()).creation_flags(0x0800_0000).spawn().is_ok()
+}
+
+/// Opens a settings page from a long-lived host such as reshell or topbar.
 pub fn open(uri: &str) {
-    if let (Some(page), Some(exe)) = (own_page(uri), own_exe()) {
-        if Command::new(exe).arg(page).stdin(Stdio::null()).creation_flags(0x0800_0000).spawn().is_ok() {
-            return;
-        }
+    if try_open_winrust(uri) {
+        return;
     }
     let uri = uri.to_string();
-    std::thread::spawn(move || run(&uri)); // shortcut: dies with the host process, which is long-lived (reshell, topbar)
+    std::thread::spawn(move || open_windows(&uri));
 }
 
 #[cfg(test)]

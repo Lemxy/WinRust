@@ -3,6 +3,7 @@
 //! the end comes to the window as WM_JOB.
 use std::{
     fs,
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -11,6 +12,7 @@ use std::{
     time::Instant,
 };
 use winrust_common::{t, tf};
+use super::native_archive;
 
 pub struct Progress {
     pub what: String, // "Copying", "Packing x.zip"...
@@ -309,6 +311,36 @@ fn zip_now(from: &[PathBuf], dest: &Path, p: &Progress) -> Result<(), String> {
 
 pub fn is_archive(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("7z"))
+        || (native_archive::handles(p) && native_archive::available())
+}
+
+fn staged_path(dir: &Path) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    dir.join(format!(".winrust-archive-{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Relaxed)))
+}
+
+fn publish_archive_output(staged: &Path, dir: &Path, name: &str, folder: bool) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let src = wide(staged);
+    loop {
+        let out = free_name(dir, name, folder);
+        if unsafe { MoveFileExW(src.as_ptr(), wide(&out).as_ptr(), 0) } != 0 { return Ok(()); }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists { return Err(error); }
+    }
+}
+
+pub fn pack_native(h: isize, paths: Vec<PathBuf>, dir: PathBuf, name: String, format: native_archive::Format) -> bool {
+    let what = tf!("Упаковка {}", "Packing {}", ja: "{} を圧縮中", pt: "Compactando {}", zh: "正在压缩 {}", name);
+    spawn(h, what, move |p| {
+        let staged = staged_path(&dir);
+        fs::File::create_new(&staged).map_err(|e| e.to_string())?;
+        let result = native_archive::create(&paths, &staged, format, || p.cancelled())
+            .and_then(|()| publish_archive_output(&staged, &dir, &name, false).map_err(|e| e.to_string()));
+        if result.is_err() { let _ = fs::remove_file(&staged); }
+        if p.cancelled() { Ok(()) } else { result }
+    })
 }
 
 /// Unpacks each archive into a new folder named after it, next to it.
@@ -317,13 +349,13 @@ pub fn extract(h: isize, archives: Vec<PathBuf>, dir: PathBuf) -> bool {
     spawn(h, what, move |p| {
         p.total_files.store(archives.len() as u64, Relaxed);
         for a in &archives {
-            let stem = a.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            let out = free_name(&dir, &stem, true);
-            let r = extract_with(a, &out, p);
-            if r.is_err() && p.cancelled() {
-                let _ = fs::remove_dir_all(&out); // the folder is the one just made for this archive
-                return Ok(());
-            }
+            let stem = native_archive::directory_name(a);
+            let staged = staged_path(&dir);
+            fs::create_dir(&staged).map_err(|e| e.to_string())?;
+            let r = extract_with(a, &staged, p)
+                .and_then(|()| publish_archive_output(&staged, &dir, &stem, true).map_err(|e| e.to_string()));
+            if r.is_err() { let _ = fs::remove_dir_all(&staged); }
+            if p.cancelled() { return Ok(()); }
             r.map_err(|e| format!("{}: {e}", a.display()))?;
             p.files.fetch_add(1, Relaxed);
         }
@@ -341,6 +373,9 @@ fn extract_with(archive: &Path, out: &Path, p: &Progress) -> Result<(), String> 
     let is7z = archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("7z"));
     if is7z {
         return sevenz_rust2::decompress_file(archive, out).map_err(|e| e.to_string());
+    }
+    if native_archive::handles(archive) {
+        return native_archive::extract(archive, out, || p.cancelled());
     }
     crate::zipx::extract(archive, out, |t| _ = p.total_bytes.fetch_add(t, Relaxed), |n| { p.bytes.fetch_add(n, Relaxed); !p.cancelled() })
 }
@@ -555,6 +590,7 @@ mod tests {
         assert!(same_volume(Path::new(r"C:\a"), Path::new(r"c:\b\c")));
         assert!(!same_volume(Path::new(r"C:\a"), Path::new(r"D:\a")));
         assert_eq!(zip_name(Path::new(r"a\b\c.txt")), "a/b/c.txt");
-        assert!(is_archive(Path::new("x.ZIP")) && is_archive(Path::new("y.7z")) && !is_archive(Path::new("z.rar")));
+        assert!(is_archive(Path::new("x.ZIP")) && is_archive(Path::new("y.7z")));
+        assert_eq!(is_archive(Path::new("z.rar")), crate::native_archive::available());
     }
 }
