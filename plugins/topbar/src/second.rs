@@ -219,15 +219,26 @@ unsafe fn shown(w: HWND) -> Vec<usize> {
     BTNS.with_borrow(|b| {
         let own = |i: &usize| b[*i].mon == m;
         // Start, then pins with no window here (their primary entry launches), then this monitor's buttons
-        let idle = |i: &usize| *i > 0 && b[*i].mon == 0 && b[*i].pin.is_some() && !b.iter().any(|o| o.mon == m && o.pin == b[*i].pin);
+        let idle = |i: &usize| *i > 0 && b[*i].mon == 0 && !b[*i].extra && b[*i].pin.is_some() && !b.iter().any(|o| o.mon == m && o.pin == b[*i].pin);
         std::iter::once(0).chain((0..b.len()).filter(idle)).chain((0..b.len()).filter(own)).collect()
     })
 }
 
-unsafe fn geometry(width: i32, n: i32) -> (i32, i32, i32) {
+unsafe fn geometry(width: i32, list: &[usize], kept: usize) -> ButtonRow {
+    let gap = sc(4);
+    if opt(Opt::NeverCombine) != 0 {
+        let right = tray_x(width, kept, 0) - gap;
+        let own = opt(Opt::OwnMonitor) != 0;
+        let mut row = BTNS.with_borrow(|buttons| {
+            let labels = list.iter().map(|&i| buttons.get(i).is_some_and(|b| b.title.is_some() && (!own || b.mon != 0)));
+            ButtonRow::fit(right - gap, labels, gap, sc(44), sc(180))
+        });
+        row.start = if i18n::style::align_left() { gap } else { ((width - row.len()) / 2).min(right - row.len()).max(gap) };
+        return row;
+    }
     let tray = TAPPS.with_borrow(|t| t.len().min(8)) as i32 * sc(TRAY_W); // shortcut: room for 8 kept icons before they meet the buttons
-    let (x0, bw) = row(width, n, sc(4), sc(44), clock_w() + tray, i18n::style::align_left());
-    (x0, bw, n)
+    let (start, width) = row(width, list.len() as i32, gap, sc(44), clock_w() + tray, i18n::style::align_left());
+    ButtonRow::with_widths(start, gap, std::iter::repeat_n(width, list.len()))
 }
 
 /// CLOCK, CHEV, TAPP + the icon's place on this bar, a button index (0 = Start) or NONE.
@@ -243,9 +254,7 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
         return if k == 0 { CHEV } else { TAPP + k as i32 - 1 };
     }
     let list = shown(w);
-    let (x0, bw, n) = geometry(r.right, list.len() as i32);
-    let (d, step) = (x - x0, bw + sc(4));
-    if d < 0 || d % step >= bw || d / step >= n { NONE } else { list[(d / step) as usize] as i32 }
+    geometry(r.right, &list, n_icons).hit(x).map_or(NONE, |slot| list[slot] as i32)
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -267,15 +276,17 @@ unsafe fn paint(hwnd: HWND) {
     let hot = if HOT.get().0 == hwnd { HOT.get().1 } else { NONE };
     let fg = GetForegroundWindow();
     let list = shown(hwnd);
-    let (x0, bw, _) = geometry(cr.right, list.len() as i32);
+    let kept = icons(hwnd);
+    let row = geometry(cr.right, &list, kept.len());
     BTNS.with_borrow(|btns| {
-        for (slot, &i) in list.iter().enumerate() {
+        for (slot, &i) in list.iter().take(row.count()).enumerate() {
             let Some(b) = btns.get(i) else { continue };
-            let x = x0 + slot as i32 * (bw + sc(4));
-            let r = RECT { left: x, top, right: x + bw, bottom: bot };
+            let (x, right) = row.bounds(slot);
+            let bw = right - x;
+            let r = RECT { left: x, top, right, bottom: bot };
             let away = crate::opt(crate::Opt::OwnMonitor) != 0 && b.mon == 0;
             let act = !away && b.wins.contains(&fg);
-            let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w)));
+            let att = !act && (opt(Opt::NeverCombine) == 0 || !away) && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w)));
             if att {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             } else if act {
@@ -291,23 +302,20 @@ unsafe fn paint(hwnd: HWND) {
                 }
                 continue;
             }
-            let ic = match b.pin {
+            let ic = match b.pin.filter(|_| away || b.title.is_none() || b.icon.is_null()) {
                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
                 None => b.icon,
             };
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
             let isz = icon_px().min(bw - sc(6));
-            if !ic.is_null() {
-                DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2), ic, isz, isz, 0, null_mut(), DI_NORMAL);
-            }
+            paint_app_icon(dc, r, ic, isz, 0, if away { None } else { b.title.as_deref() });
             if !away && !b.wins.is_empty() {
-                let pw = if act { sc(18) } else { sc(6) };
+                let pw = (if act { sc(18) } else { sc(6) }).min(bw);
                 fill(dc, RECT { left: x + (bw - pw) / 2, top: bot - sc(4), right: x + (bw + pw) / 2, bottom: bot - sc(1) }, if act || att { pal().accent } else { pal().dim }, sc(3));
             }
         }
     });
 
-    let kept = icons(hwnd);
     let cell = |k: usize| {
         let left = tray_x(cr.right, kept.len(), k);
         RECT { left, top, right: left + sc(TRAY_W), bottom: bot }
@@ -418,6 +426,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             press_button(hwnd, hit(hwnd, x), msg);
             InvalidateRect(hwnd, null(), 0);
+        }
+        WM_RBUTTONUP if opt(Opt::NeverCombine) != 0 => {
+            let i = hit(hwnd, x);
+            let own = opt(Opt::OwnMonitor) != 0;
+            let window = i > 0 && BTNS.with_borrow(|b| b.get(i as usize).is_some_and(|b| b.title.is_some() && (!own || b.mon != 0)));
+            if window {
+                let mut bar: RECT = zeroed();
+                GetWindowRect(hwnd, &mut bar);
+                app_menu_at(i, bar.left + x);
+                fly::move_to_bar(fly::Kind::Menu, bar, at_top());
+            }
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }

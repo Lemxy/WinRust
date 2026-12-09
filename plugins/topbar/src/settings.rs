@@ -276,11 +276,19 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             };
             let align = [(false, t!("По центру, как в Windows 11", "Centered, like Windows 11", ja: "中央 (Windows 11 風)", pt: "No centro, como no Windows 11", zh: "居中，如同 Windows 11").to_string()), (true, t!("Слева, как в Windows 10", "On the left, like Windows 10", ja: "左 (Windows 10 風)", pt: "À esquerda, como no Windows 10", zh: "靠左，如同 Windows 10").to_string())];
             let start = [(false, t!("Вместе с кнопками программ", "With the app buttons", ja: "アプリのボタンと一緒", pt: "Junto com os botões dos aplicativos", zh: "与应用按钮在一起").to_string()), (true, t!("Отдельно, в самом углу", "On its own, in the corner", ja: "単独で隅に配置", pt: "Sozinho, no canto", zh: "单独放在角落").to_string())];
+            let combine = [
+                (0, t!("Всегда", "Always", ja: "常に", pt: "Sempre", zh: "始终").to_string()),
+                (1, t!("Никогда", "Never", ja: "結合しない", pt: "Nunca", zh: "从不").to_string()),
+            ];
             vec![
                 head(t!("Где стоят", "Where they sit", ja: "配置", pt: "Onde ficam", zh: "位置")),
                 choice(t!("Кнопки программ", "App buttons", ja: "アプリのボタン", pt: "Botões dos aplicativos", zh: "应用按钮"), &align, st::align_left(), |on| {
                     st::set_align_left(on);
                     relook(true);
+                }),
+                choice(t!("Группировать окна", "Combine windows", ja: "ウィンドウを結合", pt: "Combinar janelas", zh: "合并窗口"), &combine, u32::from(crate::opt(Opt::NeverCombine) != 0), |mode| {
+                    crate::set_opt(Opt::NeverCombine, mode);
+                    crate::refresh_button_mode();
                 }),
                 choice(t!("Кнопка Пуск", "Start button", ja: "スタート ボタン", pt: "Botão Iniciar", zh: "开始按钮"), &start, st::start_left(), |on| {
                     st::set_start_left(on);
@@ -347,6 +355,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 ..Row::new(t!("Сбросить всё по умолчанию", "Reset everything to defaults", ja: "すべて初期設定に戻す", pt: "Restaurar tudo ao padrão", zh: "将所有设置恢复默认"), Kind::Danger, |_| {
                     i18n::style::reset_all();
                     crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, 0));
+                    crate::refresh_button_mode();
                     relook(true);
                 })
             },
@@ -522,8 +531,13 @@ unsafe fn key(h: HWND, vk: u16) {
     InvalidateRect(h, null(), 0);
 }
 
-unsafe fn hit(x: i32, y: i32) -> Option<Hit> {
-    HITS.with_borrow(|v| v.iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|&(_, h)| h))
+fn hit(x: i32, y: i32) -> Option<Hit> {
+    HITS.with_borrow(|targets| {
+        targets.iter()
+            .filter(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            .max_by_key(|(_, target)| matches!(target, Hit::Chip(..)))
+            .map(|&(_, target)| target)
+    })
 }
 
 unsafe fn paint(h: HWND) {
@@ -770,6 +784,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choice_buttons_receive_clicks_inside_a_row() {
+        let row = RECT { left: 0, top: 0, right: 200, bottom: 40 };
+        let always = RECT { left: 100, top: 6, right: 147, bottom: 34 };
+        let never = RECT { left: 151, top: 6, right: 200, bottom: 34 };
+        HITS.set(vec![(always, Hit::Chip(0, 0)), (never, Hit::Chip(0, 1)), (row, Hit::Row(0))]);
+        assert!(hit(110, 20) == Some(Hit::Chip(0, 0)));
+        assert!(hit(180, 20) == Some(Hit::Chip(0, 1)));
+        assert!(hit(149, 20) == Some(Hit::Row(0)));
+        assert!(hit(201, 20).is_none());
+    }
 
     #[test]
     fn keys_skip_captions_and_stop_at_the_ends() {
