@@ -32,6 +32,7 @@ mod lang;
 mod settings;
 mod second; // a bar on every other monitor
 mod notif; // notifications under the calendar
+mod rem; // reminders of the calendar
 mod thumbs;
 mod wmi;
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
@@ -1172,6 +1173,10 @@ unsafe fn lnk_target(lnk: &[u16]) -> String {
 
 /// The target's own icon: SHGetFileInfo on the .lnk adds the shortcut arrow, so that is only the fallback.
 unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
+    let ic = msix_exe_icon(target);
+    if !ic.is_null() {
+        return ic;
+    }
     let ic = item_icon(&resolve_cmd(&wstr_of(lnk)), icon_px());
     if !ic.is_null() {
         return ic;
@@ -1186,6 +1191,15 @@ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
         icon = sfi.hIcon;
     }
     icon
+}
+
+/// Icon of a Store (MSIX) app's exe, from its app id: the exe itself (WhatsApp.Root.exe) may embed none and the shell then
+/// gives a blank one. Null if `exe` is not inside a package folder or no app id matches.
+unsafe fn msix_exe_icon(exe: &str) -> HICON {
+    let Some((family, _)) = msix_family(exe) else { return null_mut() };
+    let prefix = format!("{family}!");
+    let Some(id) = fly::apps_folder().into_iter().map(|a| a.1).find(|id| id.to_lowercase().starts_with(&prefix)) else { return null_mut() };
+    item_icon(&format!(r"shell:AppsFolder\{id}"), icon_px())
 }
 
 /// Size app icons are drawn at. Icons are loaded at exactly this size:
@@ -1254,7 +1268,10 @@ unsafe fn win_icon(w: HWND) -> HICON {
         }
         return own(w);
     }
-    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| item_icon(&exe, icon_px())));
+    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| {
+        let ic = msix_exe_icon(&exe);
+        if ic.is_null() { item_icon(&exe, icon_px()) } else { ic }
+    }));
     if ic.is_null() { own(w) } else { ic }
 }
 
@@ -1437,6 +1454,12 @@ unsafe fn taskband_links() -> Vec<((String, String), PathBuf)> {
         // The unpinned list holds the resolved key (unpin() reads it from that same file), so it is checked after resolving.
         if key.0.ends_with(".lnk") {
             let real = PathBuf::from(&key.0);
+            // Windows still lists this pin but its file is gone (deleted by hand or a cleaner): bring back our last copy
+            if !real.is_file() {
+                if let Some(bk) = real.file_name().map(|n| appdata_file(r"topbar-taskband\backup").join(n)).filter(|b| b.is_file()) {
+                    let _ = std::fs::copy(bk, &real);
+                }
+            }
             let rk = pin_key(&wide(&real.to_string_lossy()));
             if real.is_file() && !rk.0.is_empty() && !gone.contains(&key_line(&rk)) {
                 out.push((rk, real));
@@ -1462,6 +1485,14 @@ unsafe fn load_pins() {
     let dir = PathBuf::from(appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
     let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
     files.sort();
+    // keep a copy of every pin shortcut, for taskband_links() to restore from (copies of pins removed in Windows are harmless: only a pin Windows still lists is restored)
+    let bk = appdata_file(r"topbar-taskband\backup");
+    let _ = std::fs::create_dir_all(&bk);
+    for f in &files {
+        if let Some(n) = f.file_name() {
+            let _ = std::fs::copy(f, bk.join(n));
+        }
+    }
     files.sort_by_key(|f| std::cmp::Reverse(lnk_uses(f))); // most used first (stable: ties stay alphabetical)
     // the Windows taskbar's own order (#90) and the pins that have no file in the folder (#93)
     let fav = taskband_links();
@@ -1487,6 +1518,9 @@ unsafe fn load_pins() {
         let aumid = lnk_aumid(&lnk).to_lowercase();
         PINS.with_borrow_mut(|p| p.push(Pin { lnk, target, args, aumid, icon }));
     }
+    // topbar-taskband\pins.log: one line per pin, problems marked, so a blank icon or a dead pin shows up without looking at the bar
+    let log: String = PINS.with_borrow(|p| p.iter().map(|x| format!("{}{} | {} {}\n", if x.icon.is_null() { "NO-ICON " } else { "" }, if !x.target.is_empty() && !std::path::Path::new(&x.target).exists() { "MISSING-TARGET" } else { "ok" }, x.target, x.args)).collect());
+    let _ = std::fs::write(appdata_file(r"topbar-taskband\pins.log"), log);
     // once: a File Explorer button for the installed file manager (the marker keeps an unpinned one gone)
     let marker = appdata_file("topbar-explorer-pin.txt");
     let rx = std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe"));
@@ -1668,6 +1702,7 @@ fn refresh_windows() {
 fn refresh_status() {
     let n = TICK.get();
     TICK.set(n + 1);
+    rem::check(); // a reminder that fell due pops up
     unsafe {
         let mut p: SYSTEM_POWER_STATUS = zeroed();
         let ok = GetSystemPowerStatus(&mut p) != 0 && p.BatteryFlag & 128 == 0 && p.BatteryLifePercent <= 100;
@@ -1886,8 +1921,25 @@ impl Layout {
 
 #[derive(Clone, PartialEq, Eq)]
 enum DragButton { Pin(Vec<u16>), Window(isize) }
-struct ButtonDrag { button: DragButton, start_x: i32, start_y: i32, moved: bool }
+struct ButtonDrag { button: DragButton, start_x: i32, start_y: i32, moved: bool, grab: i32, cur_x: i32 } // grab: where on the button it was taken
 thread_local! { static BUTTON_DRAG: RefCell<Option<ButtonDrag>> = const { RefCell::new(None) }; }
+// where each button was last drawn (x), so one that changed slot glides there instead of jumping (Windows-style reorder)
+thread_local! { static SLIDE: RefCell<Vec<(DragButton, f32)>> = const { RefCell::new(Vec::new()) }; }
+
+/// The x to draw `key` at when its slot is at `target`: a step of the glide from where it was; asks for another frame until it arrives.
+fn slide_x(key: &Option<DragButton>, target: i32) -> i32 {
+    let Some(key) = key else { return target };
+    SLIDE.with_borrow_mut(|v| {
+        let at = match v.iter_mut().find(|(k, _)| k == key) {
+            Some(e) => e,
+            None => { v.push((key.clone(), target as f32)); v.last_mut().unwrap() }
+        };
+        let d = target as f32 - at.1;
+        at.1 = if d.abs() < 1.0 { target as f32 } else { at.1 + d * 0.3 };
+        if at.1 != target as f32 { BUSY.set(true); }
+        at.1.round() as i32
+    })
+}
 
 fn move_item<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
     if from >= items.len() || to >= items.len() || from == to { return false; }
@@ -2425,6 +2477,48 @@ unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     GdipDeleteGraphics(g);
 }
 
+const CHARGE_BARS: i32 = 4;
+const CHARGE_STEP_MS: u64 = 400; // one bar more per step
+
+/// Bars lit at time `ms` while charging: 0, 1 … 4, over again.
+fn charge_bars(ms: u64) -> i32 {
+    (ms / CHARGE_STEP_MS % (CHARGE_BARS as u64 + 1)) as i32
+}
+
+/// The inside of the battery outlined by `b`: the level; while charging bars that fill up one by one, as on an old Nokia;
+/// full and still plugged in, the level with a bolt.
+unsafe fn battery_level(dc: HDC, b: RECT, pct: i32, ac: bool, col: u32) {
+    let (left, top, bottom, w) = (b.left + sc(2), b.top + sc(2), b.bottom - sc(2), b.right - b.left - sc(4));
+    if ac && pct < 100 {
+        let gap = sc(1).max(1);
+        for k in 0..charge_bars(now_ms()) {
+            let (l, r) = (left + (w + gap) * k / CHARGE_BARS, left + (w + gap) * (k + 1) / CHARGE_BARS - gap);
+            fill(dc, RECT { left: l, top, right: r, bottom }, col, sc(1));
+        }
+        return;
+    }
+    fill(dc, RECT { left, top, right: left + (w * pct / 100).max(sc(1)), bottom }, col, sc(2));
+    if ac {
+        bolt(dc, RECT { top: b.top - sc(4), bottom: b.bottom + sc(4), ..b });
+    }
+}
+
+/// A solid charging bolt filling the height of `r`, centred; its border in the bar colour keeps it readable on the green fill.
+unsafe fn bolt(dc: HDC, r: RECT) {
+    use windows_sys::Win32::Graphics::Gdi as g;
+    let (h, cx) = (r.bottom - r.top, (r.left + r.right) / 2);
+    let w = h * 2 / 3;
+    // corners in tenths of the bolt's box
+    let pts = [(6, 0), (0, 6), (4, 6), (3, 10), (10, 4), (6, 4), (8, 0)].map(|(x, y)| POINT { x: cx - w / 2 + w * x / 10, y: r.top + h * y / 10 });
+    let (pen, brush) = (g::CreatePen(g::PS_SOLID, sc(1).max(1), pal().bg), g::CreateSolidBrush(pal().text));
+    let (op, ob) = (g::SelectObject(dc as _, pen), g::SelectObject(dc as _, brush));
+    g::Polygon(dc as _, pts.as_ptr() as _, pts.len() as i32);
+    g::SelectObject(dc as _, op);
+    g::SelectObject(dc as _, ob);
+    g::DeleteObject(pen);
+    g::DeleteObject(brush);
+}
+
 unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     SetTextColor(dc, c);
     let w = wide(s);
@@ -2625,8 +2719,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         let (bx, by) = (cx - bw / 2 - sc(1), y1 + sc(SYS_VOL));
         fill(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, col, sc(4));
         fill(dc, RECT { left: bx + sc(1), top: by + sc(1), right: bx + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
-        let fw = ((bw - sc(4)) * pct / 100).max(sc(1));
-        fill(dc, RECT { left: bx + sc(2), top: by + sc(2), right: bx + sc(2) + fw, bottom: by + bh - sc(2) }, col, sc(2));
+        battery_level(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, pct, ac, col);
         fill(dc, RECT { left: bx + bw + sc(1), top: by + sc(3), right: bx + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1));
         SelectObject(dc, f_small);
         text(dc, &format!("{pct}%"), cell(y1 + sc(SYS_VOL + SYS_BAT_W + 8), sc(18)), pal().text, DT_CENTER);
@@ -2747,19 +2840,33 @@ unsafe fn paint(hwnd: HWND) {
     let (top, bot) = (sc(4), h - sc(4));
     let mid = (top + bot) / 2;
     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
-    let hot = HOT.get();
+    // a button being dragged follows the pointer (drawn last, on top); the others glide to their slots
+    let dragging = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| (d.button.clone(), d.cur_x - d.grab)));
+    let hot = if dragging.is_some() { -1 } else { HOT.get() };
     let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
 
     paint_lead(dc, &l, hot, f_glyph, cell);
 
     // Start, pinned apps, open windows (center)
     BTNS.with_borrow(|btns| {
-        for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate() {
-            let x = l.btn_pos(i as i32);
+        let n = btns.len().min(PRIMARY_N.get());
+        let keys: Vec<Option<DragButton>> = (0..n).map(|i| if i == 0 { None } else { key_for_button(&btns[i]) }).collect();
+        let mut order: Vec<usize> = (0..n).collect();
+        if let Some((d, _)) = &dragging {
+            if let Some(p) = keys.iter().position(|k| k.as_ref() == Some(d)) { order.remove(p); order.push(p); }
+        }
+        for i in order {
+            let b = &btns[i];
+            let lifted = dragging.as_ref().is_some_and(|(d, _)| keys[i].as_ref() == Some(d));
+            let x = if lifted {
+                let x = dragging.as_ref().map_or(0, |d| d.1).clamp(l.x0, (l.apps.0 - l.bw).max(l.x0));
+                SLIDE.with_borrow_mut(|v| if let Some(e) = v.iter_mut().find(|(k, _)| Some(k) == keys[i].as_ref()) { e.1 = x as f32 }); // dropping glides from here
+                x
+            } else if i == 0 { l.btn_pos(0) } else { slide_x(&keys[i], l.btn_pos(i as i32)) };
             let r = RECT { left: x, top, right: x + l.bw, bottom: bot };
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
-            let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
+            let (th, ta, tp) = (if lifted { 1.0 } else { hv(i as i32, hot == i as i32) }, hv(2000 + i as i32, act), press_t(i as i32));
             if th > 0.01 || ta > 0.01 || tp > 0.0 {
                 fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
             }
@@ -2800,6 +2907,7 @@ unsafe fn paint(hwnd: HWND) {
                 }
             }
         }
+        SLIDE.with_borrow_mut(|v| v.retain(|(k, _)| keys.iter().any(|x| x.as_ref() == Some(k)))); // closed windows leave no entry
     });
 
     // a hairline between the app buttons and the tray side
@@ -2852,8 +2960,7 @@ unsafe fn paint(hwnd: HWND) {
         let by = mid - bh / 2;
         fill(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, col, sc(4)); // outline
         fill(dc, RECT { left: x + sc(1), top: by + sc(1), right: x + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
-        let fw = ((bw - sc(4)) * pct / 100).max(sc(1));
-        fill(dc, RECT { left: x + sc(2), top: by + sc(2), right: x + sc(2) + fw, bottom: by + bh - sc(2) }, col, sc(2));
+        battery_level(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, pct, ac, col);
         fill(dc, RECT { left: x + bw + sc(1), top: by + sc(3), right: x + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1)); // terminal nub
         SelectObject(dc, f_txt);
         text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
@@ -2878,6 +2985,13 @@ unsafe fn paint(hwnd: HWND) {
         SetTimer(hwnd, 4, 16, None); // next animation frame
     } else {
         KillTimer(hwnd, 4);
+    }
+    // the charging bars move: a repaint per step, only while charging
+    let (pct, ac) = BAT.get();
+    if ac && (0..100).contains(&pct) {
+        SetTimer(hwnd, 9, CHARGE_STEP_MS as u32, None);
+    } else {
+        KillTimer(hwnd, 9);
     }
     EndPaint(hwnd, &ps);
 }
@@ -3814,6 +3928,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             InvalidateRect(hwnd, null(), 0); // the label shows the new language right away
         }
+        WM_TIMER if wp == 9 => _ = InvalidateRect(hwnd, null(), 0), // the next charging bar
         WM_TIMER if wp == 4 => {
             InvalidateRect(hwnd, null(), 0);
         }
@@ -3876,7 +3991,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let x = (lp & 0xffff) as i16 as i32;
             let y = (lp >> 16) as i16 as i32;
-            BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
+            BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { d.cur_x = x; if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
             let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
             if let Some(from) = moving {
                 if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(from, to); }
@@ -3916,7 +4031,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let h = hit(hwnd, x, y);
             if msg == WM_LBUTTONDOWN {
                 if let Some(button) = button_key(h) {
-                    BUTTON_DRAG.set(Some(ButtonDrag { button, start_x: x, start_y: y, moved: false }));
+                    let grab = if vert() { 0 } else { (x - bar_layout(hwnd).btn_pos(h)).clamp(0, bar_layout(hwnd).bw) };
+                    BUTTON_DRAG.set(Some(ButtonDrag { button, start_x: x, start_y: y, moved: false, grab, cur_x: x }));
                     SetCapture(hwnd);
                     hide_tip(hwnd);
                     press(h);
