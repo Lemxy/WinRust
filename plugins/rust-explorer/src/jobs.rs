@@ -42,11 +42,11 @@ pub fn status_text() -> Option<String> {
     let secs = p.started.elapsed().as_secs_f64().max(0.1);
     let mut s = p.what.clone();
     if tf > 0 {
-        let count = tf!("файлов: {} из {}", "{} of {} files", ja: "{} 個中 {}", pt: "{} de {} arquivos", zh: "第 {} 个文件，共 {} 个", f, tf);
+        let count = tf!("файлов: {} из {}", "{} of {} files", ja: "{} 個中 {}", pt: "{} de {} arquivos", zh: "第 {} 个文件，共 {} 个", tr: "{} / {} dosya", f, tf);
         s += &format!("  \u{00B7}  {count}");
     }
     if tb > 0 {
-        s += &format!("  \u{00B7}  {}", tf!("{} из {} ({}%)  \u{00B7}  {}/с", "{} of {} ({}%)  \u{00B7}  {}/s", ja: "{}/{} ({}%)  \u{00B7}  {}/秒", pt: "{} de {} ({}%)  \u{00B7}  {}/s", zh: "{} / {}（{}%）  \u{00B7}  {}/秒", super::size_text(b), super::size_text(tb), b * 100 / tb.max(1), super::size_text((b as f64 / secs) as u64)));
+        s += &format!("  \u{00B7}  {}", tf!("{} из {} ({}%)  \u{00B7}  {}/с", "{} of {} ({}%)  \u{00B7}  {}/s", ja: "{}/{} ({}%)  \u{00B7}  {}/秒", pt: "{} de {} ({}%)  \u{00B7}  {}/s", zh: "{} / {}（{}%）  \u{00B7}  {}/秒", tr: "{} / {} (%{})  ·  {}/sn", super::size_text(b), super::size_text(tb), b * 100 / tb.max(1), super::size_text((b as f64 / secs) as u64)));
     }
     Some(s + "\u{2026}")
 }
@@ -241,7 +241,7 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
 const PAR_MAX: u64 = 64 << 20;
 
 pub fn zip(h: isize, from: Vec<PathBuf>, dest: PathBuf) -> bool {
-    let what = tf!("Упаковка {}", "Packing {}", ja: "{} を圧縮中", pt: "Compactando {}", zh: "正在压缩 {}", dest.file_name().unwrap_or_default().to_string_lossy());
+    let what = tf!("Упаковка {}", "Packing {}", ja: "{} を圧縮中", pt: "Compactando {}", zh: "正在压缩 {}", tr: "{} paketleniyor", dest.file_name().unwrap_or_default().to_string_lossy());
     spawn(h, what, move |p| zip_now(&from, &dest, p).inspect_err(|_| _ = fs::remove_file(&dest)).or_else(|e| if p.cancelled() { Ok(()) } else { Err(e) }))
 }
 
@@ -313,7 +313,7 @@ pub fn is_archive(p: &Path) -> bool {
 
 /// Unpacks each archive into a new folder named after it, next to it.
 pub fn extract(h: isize, archives: Vec<PathBuf>, dir: PathBuf) -> bool {
-    let what = tf!("Распаковка {}", "Extracting {}", ja: "{} を展開中", pt: "Extraindo {}", zh: "正在解压 {}", archives.iter().map(|a| a.file_name().unwrap_or_default().to_string_lossy()).collect::<Vec<_>>().join(", "));
+    let what = tf!("Распаковка {}", "Extracting {}", ja: "{} を展開中", pt: "Extraindo {}", zh: "正在解压 {}", tr: "{} çıkarılıyor", archives.iter().map(|a| a.file_name().unwrap_or_default().to_string_lossy()).collect::<Vec<_>>().join(", "));
     spawn(h, what, move |p| {
         p.total_files.store(archives.len() as u64, Relaxed);
         for a in &archives {

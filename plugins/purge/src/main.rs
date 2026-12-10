@@ -121,28 +121,28 @@ fn plan(od: bool, edge: bool) {
         Ok(items) => {
             for i in &items {
                 match i {
-                    Item::Appx { name, .. } => println!("{}", tf!("  приложение (установлено)  {name}", "  app (installed)    {name}", ja: "  アプリ (インストール済み)  {name}", pt: "  app (instalado)    {name}", zh: "  应用（已安装）    {name}")),
-                    Item::Prov { name, .. } => println!("{}", tf!("  приложение (подготовлено)  {name}", "  app (provisioned)  {name}", ja: "  アプリ (プロビジョニング済み)  {name}", pt: "  app (provisionado) {name}", zh: "  应用（预置）      {name}")),
+                    Item::Appx { name, .. } => println!("{}", tf!("  приложение (установлено)  {name}", "  app (installed)    {name}", ja: "  アプリ (インストール済み)  {name}", pt: "  app (instalado)    {name}", zh: "  应用（已安装）    {name}", tr: "  uygulama (yüklü)      {name}")),
+                    Item::Prov { name, .. } => println!("{}", tf!("  приложение (подготовлено)  {name}", "  app (provisioned)  {name}", ja: "  アプリ (プロビジョニング済み)  {name}", pt: "  app (provisionado) {name}", zh: "  应用（预置）      {name}", tr: "  uygulama (ön yüklü)   {name}")),
                 }
             }
-            println!("{}", tf!("  найдено записей приложений: {}", "  {} app entries found", ja: "  アプリのエントリが {} 件見つかりました", pt: "  {} entradas de aplicativos encontradas", zh: "  找到 {} 个应用条目", items.len()));
+            println!("{}", tf!("  найдено записей приложений: {}", "  {} app entries found", ja: "  アプリのエントリが {} 件見つかりました", pt: "  {} entradas de aplicativos encontradas", zh: "  找到 {} 个应用条目", tr: "  {} uygulama girdisi bulundu", items.len()));
         }
         Err(e) => println!("  {e}"),
     }
     for t in TASKS.iter().filter(|t| task_exists(t)) {
-        println!("{}", tf!("  задача             {t}", "  task               {t}", ja: "  タスク             {t}", pt: "  tarefa             {t}", zh: "  任务               {t}"));
+        println!("{}", tf!("  задача             {t}", "  task               {t}", ja: "  タスク             {t}", pt: "  tarefa             {t}", zh: "  任务               {t}", tr: "  görev                 {t}"));
     }
     if od {
-        println!("{}", tf!("  OneDrive           {}", "  OneDrive           {}", ja: "  OneDrive           {}", pt: "  OneDrive           {}", zh: "  OneDrive           {}", onedrive_setup().map_or(t!("не найден", "not present", ja: "見つかりません", pt: "não encontrado", zh: "未安装").to_string(), |p| p.display().to_string())));
+        println!("{}", tf!("  OneDrive           {}", "  OneDrive           {}", ja: "  OneDrive           {}", pt: "  OneDrive           {}", zh: "  OneDrive           {}", tr: "  OneDrive             {}", onedrive_setup().map_or(t!("не найден", "not present", ja: "見つかりません", pt: "não encontrado", zh: "未安装").to_string(), |p| p.display().to_string())));
     }
     if edge {
-        println!("{}", tf!("  Edge               {}", "  Edge               {}", ja: "  Edge               {}", pt: "  Edge               {}", zh: "  Edge               {}", edge_setup().map_or(t!("не найден", "not present", ja: "見つかりません", pt: "não encontrado", zh: "未安装").to_string(), |p| p.display().to_string())));
+        println!("{}", tf!("  Edge               {}", "  Edge               {}", ja: "  Edge               {}", pt: "  Edge               {}", zh: "  Edge               {}", tr: "  Edge                 {}", edge_setup().map_or(t!("не найден", "not present", ja: "見つかりません", pt: "não encontrado", zh: "未安装").to_string(), |p| p.display().to_string())));
     }
 }
 
 fn apply(od: bool, edge: bool) -> Result<(), String> {
     let dir = PathBuf::from(env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into())).join("winrust-purge");
-    fs::create_dir_all(&dir).map_err(|e| tf!("{0}: {1} (нужны права администратора)", "{0}: {1} (run as admin)", ja: "{0}: {1} (管理者として実行してください)", pt: "{0}: {1} (execute como admin)", zh: "{0}: {1}（请以管理员身份运行）", dir.display(), e))?;
+    fs::create_dir_all(&dir).map_err(|e| tf!("{0}: {1} (нужны права администратора)", "{0}: {1} (run as admin)", ja: "{0}: {1} (管理者として実行してください)", pt: "{0}: {1} (execute como admin)", zh: "{0}: {1}（请以管理员身份运行）", tr: "{0}: {1} (yönetici olarak aç)", dir.display(), e))?;
     let mut log = fs::OpenOptions::new().create(true).append(true).open(dir.join("removed.txt")).map_err(|e| e.to_string())?;
     let mut failed = 0;
     let mut did = |what: String, ok: bool| {
@@ -155,12 +155,12 @@ fn apply(od: bool, edge: bool) -> Result<(), String> {
     };
     for i in found()? {
         match i {
-            Item::Appx { full, name } => did(tf!("приложение {name}", "app {name}", ja: "アプリ {name}", pt: "app {name}", zh: "应用 {name}"), ps(&format!("Remove-AppxPackage -Package '{full}' -AllUsers -ErrorAction Stop")).0),
-            Item::Prov { pkg, name } => did(tf!("подготовлено {name}", "provisioned {name}", ja: "プロビジョニング {name}", pt: "provisionado {name}", zh: "预置应用 {name}"), ps(&format!("Remove-AppxProvisionedPackage -Online -PackageName '{pkg}' -ErrorAction Stop")).0),
+            Item::Appx { full, name } => did(tf!("приложение {name}", "app {name}", ja: "アプリ {name}", pt: "app {name}", zh: "应用 {name}", tr: "uygulama {name}"), ps(&format!("Remove-AppxPackage -Package '{full}' -AllUsers -ErrorAction Stop")).0),
+            Item::Prov { pkg, name } => did(tf!("подготовлено {name}", "provisioned {name}", ja: "プロビジョニング {name}", pt: "provisionado {name}", zh: "预置应用 {name}", tr: "ön yüklü {name}"), ps(&format!("Remove-AppxProvisionedPackage -Online -PackageName '{pkg}' -ErrorAction Stop")).0),
         }
     }
     for t in TASKS.iter().filter(|t| task_exists(t)) {
-        did(tf!("задача {t}", "task {t}", ja: "タスク {t}", pt: "tarefa {t}", zh: "任务 {t}"), run("schtasks.exe", &["/Delete", "/TN", t, "/F"]).0);
+        did(tf!("задача {t}", "task {t}", ja: "タスク {t}", pt: "tarefa {t}", zh: "任务 {t}", tr: "görev {t}"), run("schtasks.exe", &["/Delete", "/TN", t, "/F"]).0);
     }
     if od {
         let _ = run("taskkill", &["/f", "/im", "OneDrive.exe"]);
@@ -179,8 +179,8 @@ fn apply(od: bool, edge: bool) -> Result<(), String> {
             None => println!("{}", t!("пропуск  Edge: не найден", "skip     Edge: not present", ja: "スキップ Edge: 見つかりません", pt: "pular    Edge: não encontrado", zh: "跳过     Edge：未安装")),
         }
     }
-    println!("{}", tf!("\nОтменить это нельзя. Журнал удалённого: {}", "\nThis cannot be undone. A log of what was removed: {}", ja: "\nこの操作は元に戻せません。削除したもののログ: {}", pt: "\nIsto não pode ser desfeito. Registro do que foi removido: {}", zh: "\n此操作无法撤销。已移除内容的日志：{}", dir.join("removed.txt").display()));
-    if failed > 0 { Err(tf!("не удалось выполнить: {} (нужны права администратора)", "{} item(s) failed (run as administrator)", ja: "{} 件失敗しました (管理者として実行してください)", pt: "{} item(ns) falharam (execute como administrador)", zh: "{} 项失败（请以管理员身份运行）", failed)) } else { Ok(()) }
+    println!("{}", tf!("\nОтменить это нельзя. Журнал удалённого: {}", "\nThis cannot be undone. A log of what was removed: {}", ja: "\nこの操作は元に戻せません。削除したもののログ: {}", pt: "\nIsto não pode ser desfeito. Registro do que foi removido: {}", zh: "\n此操作无法撤销。已移除内容的日志：{}", tr: "\nBu işlem geri alınamaz. Kaldırılanların günlüğü: {}", dir.join("removed.txt").display()));
+    if failed > 0 { Err(tf!("не удалось выполнить: {} (нужны права администратора)", "{} item(s) failed (run as administrator)", ja: "{} 件失敗しました (管理者として実行してください)", pt: "{} item(ns) falharam (execute como administrador)", zh: "{} 项失败（请以管理员身份运行）", tr: "{} öğe başarısız (yönetici olarak aç)", failed)) } else { Ok(()) }
 }
 
 fn main() {

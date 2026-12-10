@@ -35,7 +35,7 @@ pub fn answers(q: &str, mods: &[Mod], procs: impl FnOnce() -> Vec<(u32, String)>
         let mut p: Vec<(u32, String)> = procs().into_iter().filter(|(pid, n)| *pid > 4 && n.to_lowercase().contains(name)).collect();
         p.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
         for (pid, n) in p.into_iter().take(6) {
-            v.push(row(&tf!("Завершить {n}", "End {n}", ja: "{n} を終了", pt: "Encerrar {n}", zh: "结束 {n}"), &format!("PID {pid}"), "\u{E711}", &format!("kill:{pid}")));
+            v.push(row(&tf!("Завершить {n}", "End {n}", ja: "{n} を終了", pt: "Encerrar {n}", zh: "结束 {n}", tr: "{n} işlemini sonlandır"), &format!("PID {pid}"), "\u{E711}", &format!("kill:{pid}")));
         }
         return v;
     }
@@ -46,7 +46,7 @@ pub fn answers(q: &str, mods: &[Mod], procs: impl FnOnce() -> Vec<(u32, String)>
         if let Mod::Command { name, cmd } = m {
             if name.to_lowercase().contains(&ql) {
                 let shown = if cmd.starts_with(SCRIPT) { "" } else { cmd.as_str() }; // a script mod's command is its own name
-                v.push(row(name, &tf!("Мод  ·  {shown}", "Mod  ·  {shown}", ja: "MOD  ·  {shown}", pt: "Mod  ·  {shown}", zh: "模组  ·  {shown}"), "\u{EA86}", &format!("run:{cmd}")));
+                v.push(row(name, &tf!("Мод  ·  {shown}", "Mod  ·  {shown}", ja: "MOD  ·  {shown}", pt: "Mod  ·  {shown}", zh: "模组  ·  {shown}", tr: "Mod · {shown}"), "\u{EA86}", &format!("run:{cmd}")));
             }
         }
     }

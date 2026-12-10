@@ -92,7 +92,7 @@ fn trim_write((key, name): Dword<'_>, value: u32) -> Result<(), String> {
         return Err(trim_registry_error(key, name, code));
     }
     if trim_read((key, name))? != Some(value) {
-        return Err(tf!("{key}: не удалось подтвердить запись {name}", "{key}: could not verify the write to {name}", ja: "{key}: {name} への書き込みを確認できませんでした", pt: "{key}: não foi possível verificar a gravação em {name}", zh: "{key}：无法确认对 {name} 的写入"));
+        return Err(tf!("{key}: не удалось подтвердить запись {name}", "{key}: could not verify the write to {name}", ja: "{key}: {name} への書き込みを確認できませんでした", pt: "{key}: não foi possível verificar a gravação em {name}", zh: "{key}：无法确认对 {name} 的写入", tr: "{key}: yazma işlemi tamamlanamadı {name}"));
     }
     Ok(())
 }
@@ -100,13 +100,13 @@ fn trim_write((key, name): Dword<'_>, value: u32) -> Result<(), String> {
 fn saved_service_state(name: &str) -> Result<Option<ServiceState>, String> {
     let Some(value) = trim_read((RX_STATE, &format!("{name}State")))? else { return Ok(None) };
     ServiceState::from_status(value).map(Some).ok_or_else(|| tf!("{name}: неверное сохранённое состояние {value}",
-        "{name}: invalid saved service state {value}"))
+        "{name}: invalid saved service state {value}", tr: "{name}: geçersiz kayıtlı hizmet durumu {value}"))
 }
 
 fn write_service_start(name: &str, start: u32) -> Result<(), String> {
     change_start(name, start)?;
     if trim_read((&svc_key(name), "Start"))? != Some(start) {
-        return Err(tf!("{name}: не удалось подтвердить тип запуска", "{name}: could not verify the startup mode"));
+        return Err(tf!("{name}: не удалось подтвердить тип запуска", "{name}: could not verify the startup mode", tr: "{name}: başlangıç modu doğrulanamadı"));
     }
     Ok(())
 }
@@ -261,7 +261,7 @@ fn clear_folder_binding(sid: &str, verb: &str) -> Result<(), String> {
     let key = i18n::reg::for_user(verb, sid);
     run("reg", &["delete", &key, "/f"])?;
     if folder_verb_exists(sid, verb)? {
-        return Err(tf!("{key}: не удалось удалить текущую привязку", "{key}: could not remove the current binding", ja: "{key}: 現在の関連付けを削除できませんでした", pt: "{key}: não foi possível remover a associação atual", zh: "{key}：无法删除当前关联"));
+        return Err(tf!("{key}: не удалось удалить текущую привязку", "{key}: could not remove the current binding", ja: "{key}: 現在の関連付けを削除できませんでした", pt: "{key}: não foi possível remover a associação atual", zh: "{key}：无法删除当前关联", tr: "{key}: mevcut bağlamayı kaldıramadı"));
     }
     Ok(())
 }
@@ -312,7 +312,7 @@ fn restore_folder_binding(sid: &str, verb: &str, backup: &Path) -> Result<(), St
         |()| {
             run("reg", &["import", &staging.display().to_string()])?;
             if !folder_verb_exists(sid, verb)? {
-                return Err(tf!("{verb}: привязка не найдена после импорта", "{verb}: binding missing after import", ja: "{verb}: インポート後に関連付けが見つかりませんでした", pt: "{verb}: associação ausente após a importação", zh: "{verb}：导入后未找到关联"));
+                return Err(tf!("{verb}: привязка не найдена после импорта", "{verb}: binding missing after import", ja: "{verb}: インポート後に関連付けが見つかりませんでした", pt: "{verb}: associação ausente após a importação", zh: "{verb}：导入后未找到关联", tr: "{verb}: bağlamadan sonra içeri aktarma kayıp"));
             }
             Ok(())
         },
@@ -348,7 +348,7 @@ fn remove_dword((key, name): Dword<'_>) -> Result<(), String> {
         return Err(trim_registry_error(key, name, code));
     }
     if trim_read((key, name))?.is_some() {
-        return Err(tf!("{key}: не удалось подтвердить удаление {name}", "{key}: could not verify the deletion of {name}"));
+        return Err(tf!("{key}: не удалось подтвердить удаление {name}", "{key}: could not verify the deletion of {name}", tr: "{key}: silme işlemi doğrulanamadı {name}"));
     }
     Ok(())
 }

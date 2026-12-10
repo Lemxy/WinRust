@@ -481,7 +481,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
         text(dc, fonts[F_BUTTON], lc, rect(b), label, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         text(dc, fonts[F_NAME], txt, rect((r.0 + 86, r.1 + 18, badge.0 - 10, r.1 + 44)), &e.name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         let kind = if script { t!("Скрипт", "Script", ja: "スクリプト", pt: "Script", zh: "脚本") } else { t!("Команды", "Commands", ja: "コマンド", pt: "Comandos", zh: "命令") };
-        let by = if e.author.is_empty() { kind.to_string() } else { tf!("{kind}  ·  {}", "{kind}  ·  {}", ja: "{kind}  ·  {}", pt: "{kind}  ·  {}", zh: "{kind}  ·  {}", e.author) };
+        let by = if e.author.is_empty() { kind.to_string() } else { tf!("{kind}  ·  {}", "{kind}  ·  {}", ja: "{kind}  ·  {}", pt: "{kind}  ·  {}", zh: "{kind}  ·  {}", tr: "{kind} · {}", e.author) };
         text(dc, fonts[F_SMALL], dim, rect((r.0 + 86, r.1 + 46, r.2 - 18, r.1 + 68)), &by, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         text(dc, fonts[F_BODY], mix(dim, txt, 0.25), rect((r.0 + 18, r.1 + 82, r.2 - 18, b.1 - 6)), &e.desc, DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
         let tools = if inst { tools_of(k) } else { None };
@@ -566,7 +566,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
         text(dc, fonts[F_BODY], c, rect((l + 26, SH - FOOT_H, r, SH)), label, DT_SINGLELINE | DT_VCENTER);
     }
     if !all.is_empty() {
-        let n = tf!("Модов: {}  ·  установлено: {}", "{} mods  ·  {} installed", ja: "MOD {} 個  ·  インストール済み {} 個", pt: "{} mods  ·  {} instalados", zh: "{} 个模组  ·  已安装 {} 个", all.len(), counts[2]);
+        let n = tf!("Модов: {}  ·  установлено: {}", "{} mods  ·  {} installed", ja: "MOD {} 個  ·  インストール済み {} 個", pt: "{} mods  ·  {} instalados", zh: "{} 个模组  ·  已安装 {} 个", tr: "{} mod · {} yüklü", all.len(), counts[2]);
         text(dc, fonts[F_SMALL], c_faint(), rect((SW / 2, SH - FOOT_H, SW - SIDE, SH)), &n, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
     }
 }

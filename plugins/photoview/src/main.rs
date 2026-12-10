@@ -202,7 +202,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if g == GEN.load(Relaxed) {
                     APP.with_borrow_mut(|a| match r {
                         Ok(i) => (a.img, a.note) = (Some(i), String::new()),
-                        Err(e) => (a.img, a.note) = (None, winrust_common::tf!("Не удалось открыть это изображение: {}", "Cannot open this picture: {}", ja: "この画像を開けません: {}", pt: "Não foi possível abrir esta imagem: {}", zh: "无法打开这张图片：{}", e)),
+                        Err(e) => (a.img, a.note) = (None, winrust_common::tf!("Не удалось открыть это изображение: {}", "Cannot open this picture: {}", ja: "この画像を開けません: {}", pt: "Não foi possível abrir esta imagem: {}", zh: "无法打开这张图片：{}", tr: "Bu resim açılamadı: {}", e)),
                     });
                     InvalidateRect(hwnd, null(), 0);
                     title(hwnd);
