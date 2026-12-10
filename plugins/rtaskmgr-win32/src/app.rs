@@ -903,7 +903,7 @@ impl App {
             Act::Go(p) => return self.go_page(p),
             Act::RunTask => {
                 // стандартное окно «Выполнить»
-                let _ = std::process::Command::new("explorer.exe").arg("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}").spawn();
+                std::thread::spawn(run_dialog); // own thread: the dialog is modal
                 return;
             }
             Act::SetTheme(t) => {
@@ -1242,7 +1242,7 @@ impl App {
         if let Some(h) = self.win.handle.hwnd() {
             unsafe {
                 ShowWindow(h, SW_RESTORE);
-                SetForegroundWindow(h);
+                winrust_common::fg::force(h as _);
             }
         }
         // up to 5 s old from the tray: fresh numbers right away
@@ -1360,4 +1360,15 @@ mod tests {
         assert_eq!(got, vec![1, 2, 3, 4]);
         assert_eq!(descendants(&parents, &[9]), vec![9]);
     }
+}
+
+/// The Run box straight from shell32: the shell: link needs Explorer as the shell (#354).
+fn run_dialog() {
+    #[link(name = "shell32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        #[link_ordinal(61)]
+        fn RunFileDlg(owner: *mut u8, icon: *mut u8, dir: *const u16, title: *const u16, prompt: *const u16, flags: u32);
+    }
+    use std::ptr::{null, null_mut};
+    unsafe { RunFileDlg(null_mut(), null_mut(), null(), null(), null(), 0) }
 }

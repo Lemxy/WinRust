@@ -151,10 +151,15 @@ fn restore_service_setting(name: &str) -> Result<bool, String> {
 }
 
 /// Still restored on uninstall (older versions turned them off), never turned off any more: cbdhsvc is the clipboard history
-/// (Win+V), PcaSvc the compatibility assistant older games lean on (#102).
-const NO_LONGER_TRIMMED: [&str; 2] = ["cbdhsvc", "PcaSvc"];
+/// (Win+V), PcaSvc the compatibility assistant older games lean on (#102), lfsvc the location Windows 11 24H2 needs to list
+/// Wi-Fi networks (#279).
+const NO_LONGER_TRIMMED: [&str; 3] = ["cbdhsvc", "PcaSvc", "lfsvc"];
 
 fn apply_service_trim() {
+    // an update gives back what an older version turned off
+    for name in NO_LONGER_TRIMMED {
+        soft(name, restore_service_setting(name).map(|_| ()));
+    }
     for (name, start) in RX_SVCS.into_iter().filter(|(name, _)| !NO_LONGER_TRIMMED.contains(name)) {
         soft(name, apply_service_setting(name, start));
     }
@@ -463,7 +468,7 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
     for n in ["rs-shell.exe", "rust-explorer.exe"] {
         let _ = run("taskkill", &["/f", "/im", n]);
     }
-    let _ = run("powershell", &["-NoProfile", "-Command", r#"if (-not (Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Where-Object { $_.CommandLine -match '(?i)explorer\.exe"?(\s+/NoUACCheck)?\s*$' })) { runas /trustlevel:0x20000 C:\Windows\explorer.exe }"#]);
+    winrust_common::settings::ensure_explorer_shell();
     // Hand back the shell even on a failed import. Keep the executable and every export for retry.
     folder_restore?;
     let _ = fs::remove_file(rx_lnk());
