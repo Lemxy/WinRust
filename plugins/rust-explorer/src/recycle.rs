@@ -99,8 +99,20 @@ pub fn free_name(p: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
     (2..).map(|n| p.with_file_name(format!("{stem} ({n}){ext}"))).find(|c| !taken(c)).unwrap()
 }
 
+/// `$I` content is data, not fact: the original path it names must be absolute, stay on the `$R` file's
+/// drive and climb no level, or a forged `$I` would aim a restore's mkdir + rename at any path.
+fn restorable(orig: &Path, data: &Path) -> bool {
+    let drive = |p: &Path| p.to_string_lossy().bytes().next().map(|c| c.to_ascii_uppercase());
+    orig.is_absolute()
+        && !orig.components().any(|c| c == std::path::Component::ParentDir)
+        && drive(orig) == drive(data)
+}
+
 /// Puts an item back where it was deleted from (the $R file is on the same drive: a rename).
 pub fn restore(it: &Item) -> io::Result<PathBuf> {
+    if !restorable(&it.orig, &it.data) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: bad original path in the $I file", it.orig.display())));
+    }
     let to = free_name(&it.orig, |p| fs::symlink_metadata(p).is_ok());
     if let Some(d) = to.parent() { fs::create_dir_all(d)?; }
     fs::rename(&it.data, &to)?;
@@ -662,6 +674,16 @@ mod tests {
         assert!(super::parse_info(&v2("")).is_none()); // no path
         assert!(super::parse_info(&v2(r"C:\a")[..30]).is_none()); // cut short
         assert!(super::parse_info(&[3u8; 40]).is_none()); // unknown version
+    }
+
+    #[test]
+    fn restore_target_is_validated() {
+        let ok = |o: &str, d: &str| super::restorable(std::path::Path::new(o), std::path::Path::new(d));
+        assert!(ok(r"C:\Users\a\q.txt", r"C:\$Recycle.Bin\S\$R1"));
+        assert!(!ok(r"..\..\Windows\evil", r"C:\$Recycle.Bin\S\$R1"), "relative");
+        assert!(!ok(r"D:\elsewhere\q.txt", r"C:\$Recycle.Bin\S\$R1"), "other drive");
+        assert!(ok(r"d:\lower-drive\q.txt", r"D:\$Recycle.Bin\S\$R1"), "drive letter case");
+        assert!(!ok(r"C:\ok\..\elsewhere\q.txt", r"C:\$Recycle.Bin\S\$R1"), ".. inside");
     }
 
     #[test]

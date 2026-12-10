@@ -35,7 +35,7 @@ impl Action {
     /// Does it. Sleep returns only after wake-up: call from a thread that may block.
     pub fn run(self) -> io::Result<()> {
         match self.shutdown_args() {
-            Some(args) => Command::new("shutdown.exe").args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop),
+            Some(args) => Command::new(crate::sys_exe("shutdown.exe")).args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop),
             None => {
                 sleep_now();
                 Ok(())

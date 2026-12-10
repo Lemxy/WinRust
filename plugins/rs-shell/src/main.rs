@@ -107,7 +107,7 @@ fn dir() -> PathBuf { std::env::current_exe().ok().and_then(|e| e.parent().map(|
 fn find_exe(name: &str) -> PathBuf {
     let own = dir().join(name);
     if own.exists() { return own; }
-    PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join("topbar").join(name)
+    winrust_common::program_files().join("topbar").join(name)
 }
 
 fn bar_up() -> bool { unsafe { !FindWindowW(wide("topbar").as_ptr(), std::ptr::null()).is_null() } }

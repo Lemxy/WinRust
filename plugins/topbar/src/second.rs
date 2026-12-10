@@ -3,7 +3,7 @@
 //! shortcut: always horizontal (a side bar or the dock is a plain strip here), the primary monitor's scale, no tooltips,
 //! previews or app menus; a button with several windows steps through them.
 use super::*;
-use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HMONITOR};
+use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors, HMONITOR}};
 
 thread_local! {
     static BARS: RefCell<Vec<(HWND, [i32; 4])>> = const { RefCell::new(Vec::new()) }; // window and its monitor (l, t, r, b)
@@ -414,6 +414,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let t = TAPPS.with_borrow(|t| t.get(i).map(|x| (x.hwnd, x.uid, x.cb, x.ver)));
                 t.into_iter().for_each(|t| tray_click(t, msg == WM_LBUTTONUP));
             }
+        }
+        WM_RBUTTONDOWN if hit(hwnd, x) == NONE => {
+            // the same bar menu as the primary bar's, at the click: this bar's client x becomes a screen x,
+            // and the flyout anchors to this bar like every other panel opened here (see panel())
+            let mut at = POINT { x, y: 0 };
+            ClientToScreen(hwnd, &mut at);
+            fly::context_menu(at.x);
+            let mut b: RECT = zeroed();
+            GetWindowRect(hwnd, &mut b);
+            fly::menu_at(at.x, b, at_top());
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             press_button(hwnd, hit(hwnd, x), msg);

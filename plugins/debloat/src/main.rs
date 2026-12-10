@@ -292,7 +292,8 @@ fn defender_paths() -> Vec<String> {
         v.push(la.join(r"Yarn\Cache"));
         v.push(la.join(r"pnpm\store"));
     }
-    if let Some(pf) = env::var_os("ProgramFiles").map(PathBuf::from) {
+    let pf = winrust_common::program_files();
+    if pf.is_dir() {
         v.push(pf.join("Epic Games"));
     }
     v.extend(steam_libraries());
@@ -303,11 +304,17 @@ fn defender_paths() -> Vec<String> {
 
 fn steam_libraries() -> Vec<PathBuf> {
     let Some(root) = reg::get_text(&reg::user_path(r"HKCU\Software\Valve\Steam"), "SteamPath") else { return vec![] };
-    let root = root.as_str();
-    let vdf = fs::read_to_string(Path::new(root).join(r"steamapps\libraryfolders.vdf")).unwrap_or_default();
-    let mut libs = vec![PathBuf::from(root)];
+    let root = PathBuf::from(root);
+    let vdf = fs::read_to_string(root.join(r"steamapps\libraryfolders.vdf")).unwrap_or_default();
+    let mut libs = vec![root];
     libs.extend(parse_vdf_paths(&vdf).into_iter().map(PathBuf::from));
-    libs.into_iter().map(|l| l.join(r"steamapps\common")).collect()
+    // SteamPath (HKCU) and libraryfolders.vdf are user-writable, and these paths become Defender exclusions
+    // written with admin rights: keep only real library shapes - a steamapps folder with a common\ in it -
+    // and never the folders code droppers like (Temp, Downloads, Public, the recycle bin).
+    libs.into_iter().map(|l| l.join(r"steamapps\common"))
+        .filter(|common| common.parent().is_some_and(|s| s.is_dir() && (s.join("common").is_dir() || s.join("libraryfolders.vdf").is_file())))
+        .filter(|common| !["\\temp\\", "\\downloads\\", "\\$recycle.bin\\", "\\users\\public\\"].iter().any(|d| common.to_string_lossy().to_lowercase().contains(d)))
+        .collect()
 }
 
 /// `"path"		"D:\\SteamLibrary"` lines of libraryfolders.vdf (backslashes are escaped there).

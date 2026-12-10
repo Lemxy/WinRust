@@ -190,7 +190,7 @@ pub fn is_admin() -> bool {
 /// с правами администратора и без окна UAC. false — задачи нет или она не запустилась.
 pub fn run_elevated_task() -> bool {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("schtasks").args(["/run", "/tn", "rtaskmgr"]).creation_flags(0x0800_0000).status().is_ok_and(|s| s.success())
+    std::process::Command::new(winrust_common::sys_exe("schtasks")).args(["/run", "/tn", "rtaskmgr"]).creation_flags(0x0800_0000).status().is_ok_and(|s| s.success())
 }
 
 /// Запускает себя заново с запросом UAC и аргументами `args`. true — пользователь согласился.

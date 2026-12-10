@@ -342,7 +342,7 @@ fn date_text(ft: u64) -> String {
 
 /// Our own tools installed by the launcher (photoview, wiztree): the exe in Program Files, None when not installed.
 fn tool(name: &str) -> Option<PathBuf> {
-    let p = PathBuf::from(env::var_os("ProgramFiles")?).join(name).join(format!("{name}.exe"));
+    let p = winrust_common::program_files().join(name).join(format!("{name}.exe"));
     p.is_file().then_some(p)
 }
 

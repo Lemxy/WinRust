@@ -41,9 +41,33 @@ pub fn utf8_console() {
     }
 }
 
+/// Absolute path of a Windows system tool. CreateProcess searches the current directory before System32, and several
+/// callers run elevated from a folder the user picked (Downloads): a bare name would let a planted exe run with their
+/// rights. "powershell" lives one level deeper; every other name here sits straight under System32.
+pub fn sys_exe(name: &str) -> PathBuf {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    match name.strip_suffix(".exe").unwrap_or(name).to_ascii_lowercase().as_str() {
+        "powershell" => PathBuf::from(format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe")),
+        other => PathBuf::from(format!(r"{root}\System32\{other}.exe")),
+    }
+}
+
+/// The machine's Program Files from the registry, not the %ProgramFiles% variable: an elevated process inherits the
+/// user's environment, and a poisoned variable would point elevated callers at a user-writable copy. Cached: asked often.
+pub fn program_files() -> PathBuf {
+    static PF: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PF.get_or_init(|| {
+        reg::get_text(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion", "ProgramFilesDir")
+            .map(|p| PathBuf::from(p.trim()))
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+    }).clone()
+}
+
 /// The installed rust-explorer.
 pub fn file_manager() -> Option<PathBuf> {
-    std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file())
+    let rx = program_files().join(r"rust-explorer\rust-explorer.exe");
+    rx.is_file().then_some(rx)
 }
 
 /// "Show in folder": opens `path`'s folder with the file selected in the installed rust-explorer, else in Windows Explorer.
@@ -51,7 +75,7 @@ pub fn reveal(path: &str) {
     use std::{os::windows::process::CommandExt, process::Command};
     let _ = match file_manager() {
         Some(rx) => Command::new(rx).raw_arg(format!("/select,\"{path}\"")).spawn(),
-        None => Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn(),
+        None => Command::new(sys_exe("explorer.exe")).raw_arg(format!("/select,\"{path}\"")).spawn(),
     };
 }
 

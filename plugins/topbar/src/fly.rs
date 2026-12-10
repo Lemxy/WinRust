@@ -403,7 +403,7 @@ static EXE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 fn find_loose_exes(hw: HWND) {
     let q = QUERY.with_borrow(|q| q.trim().to_string());
     let gen_ = EXE_GEN.fetch_add(1, Relaxed) + 1;
-    let rs = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rs-search\rs.exe");
+    let rs = winrust_common::program_files().join(r"rs-search\rs.exe");
     if q.chars().count() < 2 || !rs.is_file() {
         return;
     }
@@ -1096,7 +1096,7 @@ pub fn context_menu(x: i32) {
             3 => open_cleaner(),
             99 => crate::open_purge(),
             // Explorer's tray icon is gone with its taskbar; this is the dialog behind it (#303)
-            4 => _ = Command::new("rundll32.exe").args(["shell32.dll,Control_RunDLL", "hotplug.dll"]).spawn(),
+            4 => _ = Command::new(winrust_common::sys_exe("rundll32.exe")).args(["shell32.dll,Control_RunDLL", "hotplug.dll"]).spawn(),
             5 => crate::bar_settings(),
             _ => crate::close_bar(), // quits the bar, brings the Windows taskbar back
         }
@@ -1194,6 +1194,20 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
     let (w, h) = (sc(size(k).0), sc(size(k).1));
     let x = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
     let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
+    FIN.set((x, y));
+    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+/// A menu opened from a second bar: centered on the click's screen x like the primary bar's, clamped into
+/// that click's own monitor (`SM_CXSCREEN` in toggle() only knows the primary one) and above/below `bar`.
+pub(crate) fn menu_at(cx: i32, bar: RECT, top: bool) {
+    if !is_open(Kind::Menu) {
+        return;
+    }
+    let (w, h) = (sc(size(Kind::Menu).0), sc(size(Kind::Menu).1));
+    let x = (cx - w / 2).min(bar.right - w - sc(8)).max(bar.left + sc(8));
+    let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
+    MENU_X.set(x);
     FIN.set((x, y));
     unsafe { SetWindowPos(FH.get(), null_mut(), x, y + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
@@ -1509,17 +1523,17 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             close();
             match p {
                 0 => {
-                    let _ = Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).creation_flags(NO_WINDOW).spawn();
+                    let _ = Command::new(winrust_common::sys_exe("rundll32.exe")).args(["user32.dll,LockWorkStation"]).creation_flags(NO_WINDOW).spawn();
                 }
                 1 => {
                     // on its own thread: the call returns only after wake-up
                     std::thread::spawn(|| sleep_now());
                 }
                 2 => {
-                    let _ = Command::new("shutdown").args(["/r", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
+                    let _ = Command::new(winrust_common::sys_exe("shutdown")).args(["/r", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
                 }
                 _ => {
-                    let _ = Command::new("shutdown").args(["/s", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
+                    let _ = Command::new(winrust_common::sys_exe("shutdown")).args(["/s", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
                 }
             }
         }

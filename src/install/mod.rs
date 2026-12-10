@@ -14,7 +14,10 @@ pub(crate) use {explorer::*, journal::*, search::*, session::*, taskmgr::*, tool
 pub(crate) fn out(prog: &str, args: &[&str]) -> Result<String, String> {
     // reg.exe: HKCU means the signed-in user's, not the elevated account's (see session.rs)
     let owned: Vec<String> = if prog == "reg" { i18n::reg::user_args(args) } else { args.iter().map(|a| a.to_string()).collect() };
-    let o = Command::new(prog).args(&owned).creation_flags(0x0800_0000).output().map_err(|e| format!("{prog}: {e}"))?;
+    // CreateProcess searches the current directory before System32, and the elevated installer can be started
+    // from a user-writable folder (Downloads): the system tools this installer runs go in by absolute path
+    let exe = if prog.contains('\\') || prog.contains('/') { prog.to_owned() } else { winrust_common::sys_exe(prog).to_string_lossy().into_owned() };
+    let o = Command::new(exe).args(&owned).creation_flags(0x0800_0000).output().map_err(|e| format!("{prog}: {e}"))?;
     if o.status.success() {
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     } else {
@@ -51,10 +54,22 @@ pub(crate) fn shortcut(lnk: &Path, target: &Path, args: &str) -> Result<(), Stri
 pub(crate) fn log(s: &str) {
     let d = program_data().join("plugin-launcher");
     let _ = fs::create_dir_all(&d);
+    harden_log_dir(&d);
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(d.join("install.log")) {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let _ = writeln!(f, "[{t}] {s}"); // shortcut: unix seconds, no date formatting; upgrade if the log gets read by humans a lot
     }
+}
+
+/// The log dir inherits %ProgramData%'s defaults, where any user may create files: once, take the user side back
+/// (admins and SYSTEM keep full control, Users keep reading for scripts\update-plugin.ps1) so the elevated log
+/// cannot be planted or edited. Harmless when this runs unelevated: icacls then just fails and is ignored.
+fn harden_log_dir(d: &Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let icacls = winrust_common::sys_exe("icacls");
+        let _ = run(&icacls.to_string_lossy(), &[&d.to_string_lossy(), "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX"]);
+    });
 }
 
 /// Copies over an exe that was just killed: taskkill returns before Windows (or an antivirus scan) releases the file, so retry ~6 s.
@@ -82,12 +97,23 @@ pub(crate) fn reg_str(key: &str, name: &str) -> Option<String> {
 include!(concat!(env!("OUT_DIR"), "/payload.rs")); // PAYLOAD: the exes listed in payload.txt, embedded by build.rs
 
 /// Update without rebuilding the launcher: an exe in `payload\` next to this one (or two levels up, the cargo
-/// target\release layout) wins over the embedded copy. Trust level = the launcher exe's own folder. Two levels up only from
-/// target\release: from C:\Program Files\WinRust it would be C:\payload, which any user may create.
+/// target\release layout) wins over the embedded copy — only with `--local-payload`. The folder trust is explicit
+/// now: an exe a user downloaded to a writable folder must not pick up a payload\ a same-user process planted
+/// there (with_payload installs and runs those elevated), while scripts\update-plugin.ps1 passes the flag for the
+/// rebuild-and-swap flow. Two levels up only from target\release: from C:\Program Files\WinRust it would be
+/// C:\payload, which any user may create.
 pub(crate) fn disk_payload() -> Option<PathBuf> {
+    if !local_payload() {
+        return None;
+    }
     let exe = env::current_exe().ok()?;
     let d = exe.parent()?;
     [Some(d.join("payload")), d.ends_with(r"target\release").then(|| d.join(r"..\..\payload"))].into_iter().flatten().find(|p| p.is_dir())
+}
+
+/// `--local-payload` on the command line (cli.rs sets this): the dev flow's consent to the launcher's own folder.
+fn local_payload() -> bool {
+    env::var_os("WINRUST_LOCAL_PAYLOAD").is_some_and(|v| v == "1")
 }
 
 /// Unpacks the `need`ed bundled plugins, runs `f` on them, deletes them. The folder is under Program Files (admin-only writable),
@@ -113,7 +139,14 @@ pub(crate) fn with_payload<T>(need: &[&str], f: impl FnOnce(&Path) -> Result<T, 
 }
 
 pub(crate) fn program_files() -> PathBuf {
-    PathBuf::from(env::var("ProgramFiles").unwrap_or(r"C:\Program Files".into()))
+    // The machine's Program Files from the registry, not the %ProgramFiles% variable: an elevated process inherits the
+    // user's environment, and a poisoned variable would aim the install and the SYSTEM update task (update::enable's
+    // home() sits under this root) at a user-writable folder. Cached: install and update paths ask for it often.
+    static PF: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PF.get_or_init(|| match reg_str(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProgramFilesDir") {
+        Some(p) if Path::new(p.trim()).is_absolute() => PathBuf::from(p.trim()),
+        _ => PathBuf::from(r"C:\Program Files"),
+    }).clone()
 }
 
 // shortcut: Windows makes at most one restore point per 24 h and it needs System Protection on; failures are ignored.

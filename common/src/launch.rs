@@ -62,7 +62,7 @@ pub fn program(target: &str) -> bool {
         if elevated() && as_session_user(&format!("\"{target}\"")) {
             return true;
         }
-        if Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
+        if Command::new(crate::sys_exe("runas")).args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
             return true;
         }
     }

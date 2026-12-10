@@ -47,7 +47,8 @@ fn targets(name: &str) -> Vec<PathBuf> {
 /// shortcut: no proxy from the user's settings (the task runs as SYSTEM); switch to WinHTTP if someone needs one.
 fn fetch(url: &str, dst: &Path) -> Result<(), String> {
     let curl = PathBuf::from(env::var("SystemRoot").unwrap_or(r"C:\Windows".into())).join(r"System32\curl.exe");
-    run(&curl.to_string_lossy(), &["-fsSL", "--retry", "2", "--max-time", "600", "-o", &dst.to_string_lossy(), url])
+    // --proto-redir: an old curl would otherwise follow an https->http redirect (GitHub redirects releases to its CDN, over https)
+    run(&curl.to_string_lossy(), &["-fsSL", "--retry", "2", "--max-time", "600", "--proto", "=https", "--proto-redir", "=https", "-o", &dst.to_string_lossy(), url])
 }
 
 /// Leftovers of earlier swaps whose program has exited since.
@@ -127,7 +128,10 @@ pub(crate) fn current() -> &'static str {
 
 /// Asks GitHub for the latest signed manifest (only to compare versions, nothing is installed); remembers a newer one in `NEWER`.
 pub(crate) fn look_for_update() -> Option<String> {
-    let work = env::temp_dir().join(format!("winrust-vercheck-{}", std::process::id()));
+    // unique per run (a pid alone would let a same-user process park a dir, or a junction, there first);
+    // nothing executes from here and only fetched, signature-verified files are written into it
+    let nano = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let work = env::temp_dir().join(format!("winrust-vercheck-{}-{nano}", std::process::id()));
     fs::create_dir_all(&work).ok()?;
     let r = (|| {
         let (mt, ms) = (work.join("manifest.txt"), work.join("manifest.sig"));

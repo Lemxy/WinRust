@@ -14,7 +14,9 @@ if (-not (Test-Path $exe)) { throw "build the launcher once first: cargo build -
 $log = "$env:ProgramData\plugin-launcher\install.log"
 $before = if (Test-Path $log) { @(Get-Content $log -Encoding UTF8).Count } else { 0 }
 $lnk = "$root\target\update-$name.lnk"
-$s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk); $s.TargetPath = $exe; $s.Arguments = "update $name"; $s.Save()
+# --local-payload: the rebuilt plugins in payload\ may override the launcher's embedded copies (only with this flag:
+# a downloaded WinRust.exe never picks up a payload\ planted next to it, see src/install/mod.rs disk_payload)
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk); $s.TargetPath = $exe; $s.Arguments = "update $name --local-payload"; $s.Save()
 Start-Process explorer.exe -ArgumentList "`"$lnk`""
 # explorer returns at once: wait for the launcher's verdict in the log (the user may take a while to answer UAC)
 $deadline = (Get-Date).AddMinutes(5)

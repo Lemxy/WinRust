@@ -1530,7 +1530,7 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         ping();
                     }
                     Cmd::BtFiles(arg) => {
-                        if std::process::Command::new("fsquirt.exe").arg(arg).spawn().is_err() {
+                        if std::process::Command::new(winrust_common::sys_exe("fsquirt.exe")).arg(arg).spawn().is_err() {
                             say(t!("Мастер передачи файлов Bluetooth (fsquirt.exe) не найден", "The Bluetooth file transfer wizard (fsquirt.exe) was not found", ja: "Bluetooth ファイル転送ウィザード (fsquirt.exe) が見つかりません", pt: "O assistente de transferência de arquivos Bluetooth (fsquirt.exe) não foi encontrado", zh: "找不到蓝牙文件传输向导（fsquirt.exe）").into());
                         }
                     }

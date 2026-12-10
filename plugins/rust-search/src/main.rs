@@ -565,7 +565,8 @@ fn bench(drive: char, args: &[String]) -> Result<(), String> {
 const TASK: &str = "rs-search";
 
 fn ps(script: &str) -> Result<String, String> {
-    let o = std::process::Command::new("powershell")
+    // absolute path: --install runs elevated, and CreateProcess would search the current directory first
+    let o = std::process::Command::new(winrust_common::sys_exe("powershell"))
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .map_err(|e| format!("cannot run powershell: {e}"))?;
@@ -577,7 +578,13 @@ fn ps(script: &str) -> Result<String, String> {
 }
 
 fn install_dir() -> std::path::PathBuf {
-    std::path::Path::new(&env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into())).join("rs-search")
+    // the machine's Program Files from the registry, not %ProgramFiles%: the SYSTEM boot task must never run a
+    // binary from a folder a user can write to, and the variable is the elevated process's inherited environment
+    let pf = winrust_common::reg::get_text(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion", "ProgramFilesDir")
+        .map(|p| std::path::PathBuf::from(p.trim()))
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| std::path::PathBuf::from("C:\\Program Files"));
+    pf.join("rs-search")
 }
 
 /// Runs `rs --serve` for every fixed NTFS drive at boot, as SYSTEM, from Program Files (admin-only writable:
@@ -587,7 +594,9 @@ fn install() -> Result<(), String> {
     let (sid, who) = match env::var(winrust_common::reg::SID_ENV).ok().filter(|s| winrust_common::reg::valid_sid(s)) {
         Some(sid) => (sid, String::new()),
         None => {
-            let who = ps("whoami /user /fo csv /nh")?;
+            // absolute path: PowerShell resolves bare names along PATH, and an inherited dev-shell PATH
+            // (Git Bash's /usr/bin first) serves a different whoami than System32's
+            let who = ps(&format!("& '{}' /user /fo csv /nh", winrust_common::sys_exe("whoami").display()))?;
             (who.trim().rsplit('"').nth(1).unwrap_or("").to_string(), who) // "DOM\user","S-1-5-..."
         }
     };

@@ -101,7 +101,7 @@ pub fn take_done() -> Vec<String> {
 }
 
 fn program_files() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()))
+    winrust_common::program_files() // the registry value: %ProgramFiles% is the caller's possibly poisoned environment
 }
 
 fn program_data() -> PathBuf {

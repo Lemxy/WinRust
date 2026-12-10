@@ -27,6 +27,11 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         let _ = writeln!(out, "{s}");
     };
     let yes = args.iter().any(|a| a == "--yes");
+    // --local-payload: the dev flow's consent to honoring payload\ next to this exe (see install::disk_payload).
+    // Not a match-arm: `update <plugin> --local-payload` must reach install_plugin like a plain `update` does.
+    if args.iter().any(|a| a == "--local-payload") {
+        unsafe { env::set_var("WINRUST_LOCAL_PAYLOAD", "1") };
+    }
     // `--lang zh` (or `--lang=zh`) also switches the interface language, so one elevated command installs and enables
     // it: the components restarted below read lang.txt and start in it.
     let lang_arg = args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix("--lang=") {
@@ -39,7 +44,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
     for a in args {
         if skip {
             skip = false;
-        } else if a == "--yes" || a.starts_with("--lang=") {
+        } else if a == "--yes" || a == "--local-payload" || a.starts_with("--lang=") {
             continue;
         } else if a == "--lang" {
             skip = true;

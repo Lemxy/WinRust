@@ -247,7 +247,7 @@ fn run(uri: &str) {
         }
         kill_stale();
         proc::kill_shell_explorers();
-        let rx = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rust-explorer\rust-explorer.exe");
+        let rx = crate::program_files().join(r"rust-explorer\rust-explorer.exe");
         if rx.is_file() && !proc::pids("rust-explorer.exe").into_iter().any(has_desktop) {
             let _ = Command::new(rx).arg("--desktop").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
         }
@@ -277,7 +277,7 @@ fn own_page(uri: &str) -> Option<&'static str> {
 /// rust-settings.exe where the installer puts it: Program Files is writable by administrators only (a user-writable
 /// folder would let any program swap the exe that Win+I starts).
 fn own_exe() -> Option<std::path::PathBuf> {
-    let exe = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join("rust-settings").join("rust-settings.exe");
+    let exe = crate::program_files().join("rust-settings").join("rust-settings.exe");
     exe.is_file().then_some(exe)
 }
 

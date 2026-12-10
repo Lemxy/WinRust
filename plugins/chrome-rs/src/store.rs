@@ -98,9 +98,42 @@ pub fn data_dir() -> Option<PathBuf> {
     Some(base)
 }
 
+/// The cookies TSV on disk starts with this header and is DPAPI-encrypted after it: cookie jars are the
+/// highest-value file the browser writes, and %APPDATA% is readable by every process running as the user.
+/// DPAPI scopes the blob to this Windows user - the model Chrome uses. A file without the header is an
+/// older build's plain TSV: it still loads (and is written back encrypted on the next `set_cookie`).
+const COOKIE_MAGIC: &[u8] = b"dpapi1\n";
+
+/// CryptProtectData (protect) / CryptUnprotectData (read) of one blob; None on failure.
+fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+    use windows::Win32::{Foundation::{HLOCAL, LocalFree}, Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptProtectData, CryptUnprotectData}};
+    unsafe {
+        let inp = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut _ };
+        let mut out = CRYPT_INTEGER_BLOB::default();
+        let ok = if protect {
+            CryptProtectData(&inp, None, None, None, None, 0, &mut out)
+        } else {
+            CryptUnprotectData(&inp, None, None, None, None, 0, &mut out)
+        };
+        if ok.is_err() || out.pbData.is_null() {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
+        Some(v)
+    }
+}
+
 fn jar() -> &'static Mutex<Jar> {
     static JAR: OnceLock<Mutex<Jar>> = OnceLock::new();
-    JAR.get_or_init(|| Mutex::new(data_dir().and_then(|d| std::fs::read_to_string(d.join("cookies.tsv")).ok()).map_or_else(Jar::default, |s| Jar::from_tsv(&s))))
+    JAR.get_or_init(|| {
+        Mutex::new(data_dir()
+            .and_then(|d| std::fs::read(d.join("cookies.tsv")).ok())
+            .map_or_else(Jar::default, |b| {
+                let plain = b.strip_prefix(COOKIE_MAGIC).and_then(|rest| dpapi(rest, false)).unwrap_or(b); // no header: an old plain TSV
+                Jar::from_tsv(&String::from_utf8_lossy(&plain))
+            }))
+    })
 }
 
 /// Cookie request header for `url` from the shared jar.
@@ -110,7 +143,11 @@ pub fn cookie_header(url: &str, with_http_only: bool) -> String { jar().lock().m
 pub fn set_cookie(url: &str, header: &str, from_js: bool) {
     let Ok(mut j) = jar().lock() else { return };
     j.set(url, header, from_js);
-    if let Some(d) = data_dir() { let _ = std::fs::write(d.join("cookies.tsv"), j.to_tsv()); }
+    if let Some(d) = data_dir() {
+        if let Some(blob) = dpapi(j.to_tsv().as_bytes(), true) {
+            let _ = std::fs::write(d.join("cookies.tsv"), [COOKIE_MAGIC, &blob].concat());
+        }
+    }
 }
 
 fn ls_file(dir: &std::path::Path) -> PathBuf { dir.join("localstorage.json") }

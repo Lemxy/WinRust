@@ -435,7 +435,7 @@ pub(crate) fn rx_install() -> Result<(), String> {
         let _ = fs::create_dir_all(lnk.parent().unwrap());
         soft(t!("overlay не запущен сейчас: он стартует при следующем входе", "overlay is not running now: it starts at the next logon", ja: "オーバーレイは現在動作していません: 次回のログオン時に起動します", pt: "o overlay não está em execução agora: ele inicia no próximo logon", zh: "rs-overlay 当前未运行：它会在下次登录时启动"), shortcut(&lnk, &sh, "--overlay"));
         if !(task_ok && run("schtasks", &["/run", "/tn", "rs-overlay"]).is_ok()) {
-            let _ = Command::new("explorer.exe").arg(&lnk).spawn();
+            let _ = Command::new(winrust_common::sys_exe("explorer.exe")).arg(&lnk).spawn();
         }
         Ok(())
     })

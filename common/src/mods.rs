@@ -127,12 +127,38 @@ pub fn safe_file(f: &str) -> bool {
     f.strip_suffix(".txt").or_else(|| f.strip_suffix(".rhai")).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
 }
 
+/// The host of an https URL, lower case: no userinfo (everything after the last '@'), no port, no path.
+/// Same rules as the sandbox's url_host (rust-search script.rs), which checks the URL a mod asks for.
+fn host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit('@').next()?.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
 /// A text file over HTTPS with the curl.exe that ships with Windows 10 1803+ (no window, 15 s at most).
+/// Redirects stay https, and the host curl ends up on must be the one asked for: a script mod's `fetch`
+/// promises exactly the hosts in its permissions line, and a redirect must not quietly widen that.
 pub fn fetch(url: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     let curl = PathBuf::from(std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into())).join(r"System32\curl.exe");
-    let o = std::process::Command::new(curl).args(["-fsSL", "--max-time", "15", "--proto", "=https", url]).creation_flags(0x0800_0000).output().ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+    let nano = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let body = std::env::temp_dir().join(format!("winrust-fetch-{}-{nano}", std::process::id()));
+    let o = std::process::Command::new(curl)
+        .args(["-fsSL", "--max-time", "15", "--max-filesize", "16777216", "--proto", "=https", "--proto-redir", "=https",
+            "-o", body.to_string_lossy().as_ref(), "-w", "%{url_effective}", "--", url])
+        .creation_flags(0x0800_0000).output().ok()?;
+    let text = std::fs::read_to_string(&body).ok();
+    let _ = std::fs::remove_file(&body);
+    let text = text?;
+    // stdout holds only the %{url_effective} line: the final address after every redirect
+    let landed = String::from_utf8_lossy(&o.stdout);
+    o.status.success().then_some(text).filter(|_| same_host(url, &landed))
+}
+
+/// Both URLs are https and on the same host (case-insensitive).
+fn same_host(a: &str, b: &str) -> bool {
+    host(a).is_some_and(|ha| host(b.trim()).is_some_and(|hb| ha == hb))
 }
 
 pub fn catalog() -> Option<Vec<Entry>> {
@@ -163,6 +189,20 @@ pub fn remove(file: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_url_hosts() {
+        assert_eq!(host("https://Api.Example.com/x?y=1").as_deref(), Some("api.example.com"));
+        assert_eq!(host("https://user@evil.com/path").as_deref(), Some("evil.com")); // userinfo is not the host
+        assert_eq!(host("https://h.test:8443/x").as_deref(), Some("h.test")); // port stripped
+        assert_eq!(host("http://h.test/x"), None, "https only");
+        assert_eq!(host("https://"), None);
+        assert_eq!(host("ftp://h.test"), None);
+        assert!(same_host("https://a.test/x", " https://A.TEST/y#z"));
+        assert!(!same_host("https://a.test/x", "https://b.test/x"));
+        assert!(!same_host("https://a.test/x", "http://a.test/x"));
+        assert!(!same_host("https://a.test/x", "garbage"));
+    }
 
     #[test]
     fn parses_lines() {

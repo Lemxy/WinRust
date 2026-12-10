@@ -930,7 +930,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             repaint();
         }
         (_, ID_UPDATE) => {
-            let _ = Command::new("explorer.exe").arg(format!("{}/latest", update::BASE)).spawn();
+            let _ = Command::new(winrust_common::sys_exe("explorer.exe")).arg(format!("{}/latest", update::BASE)).spawn();
         }
         (0, ID_EXPRESS) | (0, ID_CUSTOM) => {
             CUSTOM.set(id == ID_CUSTOM);

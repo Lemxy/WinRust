@@ -1489,8 +1489,8 @@ unsafe fn load_pins() {
     }
     // once: a File Explorer button for the installed file manager (the marker keeps an unpinned one gone)
     let marker = appdata_file("topbar-explorer-pin.txt");
-    let rx = std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe"));
-    if let Some(rx) = rx.filter(|rx| rx.is_file() && !marker.exists()) {
+    let rx = winrust_common::program_files().join(r"rust-explorer\rust-explorer.exe");
+    if let Some(rx) = rx.is_file().then_some(rx).filter(|_| !marker.exists()) {
         pin_exe(&rx.to_string_lossy(), "");
         let _ = std::fs::write(marker, "1");
     }
@@ -1740,7 +1740,7 @@ unsafe fn power_click(key: i32) {
         (t!("Выключить компьютер?", "Shut down the computer?", ja: "コンピューターをシャットダウンしますか?", pt: "Desligar o computador?", zh: "要关闭计算机吗？"), "/s")
     };
     if MessageBoxW(BAR.load(Relaxed) as HWND, wide(q).as_ptr(), wide("WinRust").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES {
-        let _ = Command::new("shutdown.exe").args([arg, "/t", "0"]).creation_flags(NO_WINDOW).spawn();
+        let _ = Command::new(winrust_common::sys_exe("shutdown.exe")).args([arg, "/t", "0"]).creation_flags(NO_WINDOW).spawn();
     }
 }
 
@@ -1754,7 +1754,7 @@ pub(crate) unsafe fn restart_menu(x: i32) {
     let sub = t!("Безопасный режим, отключение проверки драйверов", "Safe Mode, driver signature off", ja: "セーフ モード、ドライバー署名の無効化", pt: "Modo de segurança, assinatura de drivers", zh: "安全模式、禁用驱动签名");
     fly::menu(x, Some((null_mut(), "\u{E777}", t!("Перезагрузить в…", "Restart to…", ja: "再起動先…", pt: "Reiniciar em…", zh: "重启到…").to_string(), sub.to_string())), items, |i| {
         let args: &[&str] = if i == 0 { &["/r", "/o", "/t", "0"] } else { &["/r", "/fw", "/t", "0"] };
-        let ok = Command::new("shutdown.exe").args(args).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
+        let ok = Command::new(winrust_common::sys_exe("shutdown.exe")).args(args).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
         if !ok {
             let t = t!("Windows отказала в такой перезагрузке (нужны UEFI и права администратора)", "Windows refused this restart (it needs UEFI and administrator rights)", ja: "この再起動は拒否されました (UEFI と管理者権限が必要です)", pt: "O Windows recusou (precisa de UEFI e direitos de administrador)", zh: "Windows 拒绝了此重启（需要 UEFI 和管理员权限）");
             MessageBoxW(BAR.load(Relaxed) as HWND, wide(t).as_ptr(), wide("WinRust").as_ptr(), MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
@@ -2967,7 +2967,7 @@ unsafe fn open(path: &[u16]) {
     // cannot receive files dragged in from normal windows (UIPI), and PrtSc / Win+Shift+S (ms-screenclip:) do not work
     // when started elevated. With an argument and no explorer shell running, explorer.exe hands the target to its COM
     // host and does not become a shell or raise a taskbar.
-    if Command::new("explorer.exe").arg(&p).spawn().is_err() {
+    if Command::new(winrust_common::sys_exe("explorer.exe")).arg(&p).spawn().is_err() {
         ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
     }
 }
@@ -3322,19 +3322,16 @@ unsafe fn on_drop(hwnd: HWND, hd: HDROP) {
 
 /// The junk remover (purge, installed on request): lists what it would delete and asks for YES in its own elevated console.
 pub(crate) fn purge_installed() -> bool {
-    std::env::var_os("ProgramFiles").is_some_and(|pf| PathBuf::from(pf).join(r"purge\purge.exe").is_file())
+    winrust_common::program_files().join(r"purge\purge.exe").is_file()
 }
 
 unsafe fn open_purge() {
-    if let Some(pf) = std::env::var_os("ProgramFiles") {
-        let exe = PathBuf::from(pf).join(r"purge\purge.exe");
-        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.to_string_lossy()).as_ptr(), wide("--ask").as_ptr(), null(), SW_SHOWNORMAL);
-    }
+    let exe = winrust_common::program_files().join(r"purge\purge.exe");
+    ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.to_string_lossy()).as_ptr(), wide("--ask").as_ptr(), null(), SW_SHOWNORMAL);
 }
 
 unsafe fn open_cleaner() {
-    let Some(pf) = std::env::var_os("ProgramFiles") else { return };
-    let exe = PathBuf::from(pf).join(r"rtaskmgr\rs-du.exe");
+    let exe = winrust_common::program_files().join(r"rtaskmgr\rs-du.exe");
     if exe.is_file() {
         ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.to_string_lossy()).as_ptr(), wide("C: --clean --ask").as_ptr(), null(), SW_SHOWNORMAL);
     }
@@ -3405,11 +3402,11 @@ unsafe fn start_menu() {
             "!run" => run_box(),
             "!desktop" => winrust_common::desktop::toggle(),
             "!taskview" => keys(&[VK_LWIN, VK_TAB]), // virtual desktops (#83)
-            "!lock" => quiet(Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"])),
+            "!lock" => quiet(Command::new(winrust_common::sys_exe("rundll32.exe")).args(["user32.dll,LockWorkStation"])),
             "!sleep" => fly::sleep_now(),
-            "!hibernate" => quiet(Command::new("shutdown").arg("/h")),
-            "!restart" => quiet(Command::new("shutdown").args(["/r", "/t", "0"])),
-            "!shutdown" => quiet(Command::new("shutdown").args(["/s", "/t", "0"])),
+            "!hibernate" => quiet(Command::new(winrust_common::sys_exe("shutdown")).arg("/h")),
+            "!restart" => quiet(Command::new(winrust_common::sys_exe("shutdown")).args(["/r", "/t", "0"])),
+            "!shutdown" => quiet(Command::new(winrust_common::sys_exe("shutdown")).args(["/s", "/t", "0"])),
             _ => open(&wide(to)),
         }
     });
@@ -3597,7 +3594,8 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         }
         SEARCH if left => {
             // our search (rs-launcher listens for Alt+Space); without it the Start panel's own search
-            let exe = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"rs-search\rs-launcher.exe")).filter(|p| p.is_file());
+            let exe = winrust_common::program_files().join(r"rs-search\rs-launcher.exe");
+            let exe = exe.is_file().then_some(exe);
             if let Some(exe) = exe {
                 if !open_launcher() {
                     // killed: restart it; faked Alt+Space opens the window menu (#291)
@@ -3635,7 +3633,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
             fly::menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), CLOCK), None, items, |i| {
                 if i == 0 {
                     // the classic applet opens at once with or without Explorer; the Settings page needs Explorer started first
-                    let _ = Command::new("control.exe").arg("timedate.cpl").creation_flags(NO_WINDOW).spawn();
+                    let _ = Command::new(winrust_common::sys_exe("control.exe")).arg("timedate.cpl").creation_flags(NO_WINDOW).spawn();
                 } else {
                     open(&wide("ms-settings:notifications"));
                 }

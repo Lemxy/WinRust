@@ -340,7 +340,19 @@ fn extract_one(archive: &Path, out: &Path) -> Result<(), String> {
 fn extract_with(archive: &Path, out: &Path, p: &Progress) -> Result<(), String> {
     let is7z = archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("7z"));
     if is7z {
-        return sevenz_rust2::decompress_file(archive, out).map_err(|e| e.to_string());
+        // a hostile 7z could otherwise fill the disk unchecked: the declared entry sizes are summed and the
+        // extraction stops once the uncompressed total passes the cap (the default extractor, reused below,
+        // keeps the zip-slip guard, timestamps and CRCs)
+        const MAX_UNPACKED: u64 = 32 << 30; // 32 GiB
+        let mut total: u64 = 0;
+        return sevenz_rust2::decompress_file_with_extract_fn(archive, out, |e, r, dst| {
+            total = total.saturating_add(e.size());
+            if total > MAX_UNPACKED {
+                return Err(sevenz_rust2::Error::Other("the archive unpacks to more than 32 GiB".into()));
+            }
+            sevenz_rust2::default_entry_extract_fn(e, r, dst)
+        })
+        .map_err(|e| e.to_string());
     }
     crate::zipx::extract(archive, out, |t| _ = p.total_bytes.fetch_add(t, Relaxed), |n| { p.bytes.fetch_add(n, Relaxed); !p.cancelled() })
 }

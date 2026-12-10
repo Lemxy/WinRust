@@ -110,6 +110,7 @@ pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
     let ok = unsafe { DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA, ptr::null(), 0, &mut vd as *mut _ as _, size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32, &mut n, ptr::null_mut()) };
     if ok == 0 { return Err(tf!("{0}: не NTFS (код {1})", "{0}: is not NTFS (error {1})", ja: "{0}: は NTFS ではありません (エラー {1})", pt: "{0}: não é NTFS (erro {1})", zh: "{0}: 不是 NTFS（错误 {1}）", drive, unsafe { GetLastError() })); }
     let (rs, cl) = (vd.BytesPerFileRecordSegment as usize, vd.BytesPerCluster as u64);
+    if rs == 0 { return Err(tf!("{0}: у тома нет размера записи MFT (код {1})", "{0}: the volume reports no MFT record size (error {1})", ja: "{0}: MFT レコード サイズがありません (エラー {1})", pt: "{0}: o volume não informa o tamanho de registro MFT (erro {1})", zh: "{0}: 卷未报告 MFT 记录大小（错误 {1}）", drive, unsafe { GetLastError() })); }
     // Record 0 is $MFT itself: its data runs say where the whole table lives, then we read it in big chunks.
     let mut out = vec![0u8; 12 + rs];
     let inp = NTFS_FILE_RECORD_INPUT_BUFFER { FileReferenceNumber: 0 };

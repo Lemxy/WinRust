@@ -163,7 +163,7 @@ fn mpath(drive: char) -> PathBuf {
 // shortcut: a folder a user created before rs-du ever ran stays owned by them; the trusted list above keeps that harmless.
 fn lock(root: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| { let _ = std::process::Command::new("icacls").arg(root).args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "/Q"]).output(); });
+    ONCE.call_once(|| { let _ = std::process::Command::new(winrust_common::sys_exe("icacls")).arg(root).args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "/Q"]).output(); });
 }
 
 fn quarantine(p: &Path, stamp: u64, n: usize) -> bool {
@@ -188,7 +188,10 @@ fn parse(text: &str, drive: char) -> Vec<Row> {
     text.lines().filter_map(|l| {
         let mut s = l.splitn(3, '\t');
         Some((s.next()?.parse().ok()?, s.next()?.into(), s.next()?.into()))
-    }).filter(|r: &Row| r.2.starts_with(&root) && !r.2.components().any(|c| c == std::path::Component::ParentDir)).collect()
+    }).filter(|r: &Row| r.2.starts_with(&root) && !r.2.components().any(|c| c == std::path::Component::ParentDir)
+        // the original path is where restore mkdirs and renames to: the same bar as the quarantined side,
+        // so a forged manifest row (the file sits next to the exe, see mpath) cannot aim it anywhere
+        && r.1.is_absolute() && !r.1.components().any(|c| c == std::path::Component::ParentDir)).collect()
 }
 
 fn manifest(drive: char) -> (PathBuf, Vec<Row>) {
@@ -335,5 +338,10 @@ mod tests {
     fn manifest_rows_outside_the_quarantine_are_dropped() {
         let t = [r"C:\Windows\System32", r"C:\.rs-du-quarantine\..\Windows", r"D:\.rs-du-quarantine\1\a"].map(|q| format!("0\tC:\\x\t{q}")).join("\n");
         assert!(parse(&t, 'C').is_empty());
+        // the original path is restore's mkdir+rename target: relative or climbing ones are refused too
+        let t = ["0\ttmp\\x\tC:\\.rs-du-quarantine\\1\\a", "0\t..\\x\tC:\\.rs-du-quarantine\\1\\b"].join("\n");
+        assert!(parse(&t, 'C').is_empty());
+        let t = "0\tC:\\real\\place\tC:\\.rs-du-quarantine\\1\\a";
+        assert_eq!(parse(t, 'C').len(), 1);
     }
 }

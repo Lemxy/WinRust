@@ -384,7 +384,7 @@ fn main() {
             if elevation() != 3 && !has("--via-shell") && explorer_is_shell() && let Some(note) = note_path() {
                 // a token UAC cannot raise: Explorer starts a copy with its own, and that one asks
                 let _ = note.parent().map(std::fs::create_dir_all);
-                if std::fs::write(&note, format!("{mode} --via-shell")).is_ok() && std::process::Command::new("explorer.exe").arg(&exe).spawn().is_ok() {
+                if std::fs::write(&note, format!("{mode} --via-shell")).is_ok() && std::process::Command::new(winrust_common::sys_exe("explorer.exe")).arg(&exe).spawn().is_ok() {
                     return;
                 }
             }
