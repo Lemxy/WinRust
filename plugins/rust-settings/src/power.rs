@@ -137,8 +137,8 @@ pub fn timeout_text(t: Timeout) -> String {
 fn secs_text(s: u32) -> String {
     match s {
         0 => t!("Никогда", "Never", ja: "なし", pt: "Nunca", zh: "从不").into(),
-        s if s < 3600 => tf!("{} мин", "{} min", ja: "{} 分", pt: "{} min", zh: "{} min", s / 60),
-        s => tf!("{} ч", "{} h", ja: "{} 時間", pt: "{} h", zh: "{} h", s / 3600),
+        s if s < 3600 => tf!("{} мин", "{} min", ja: "{} 分", pt: "{} min", zh: "{} min", tr: "{} dk", s / 60),
+        s => tf!("{} ч", "{} h", ja: "{} 時間", pt: "{} h", zh: "{} h", tr: "{} sa", s / 3600),
     }
 }
 
