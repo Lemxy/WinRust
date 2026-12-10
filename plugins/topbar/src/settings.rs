@@ -630,6 +630,7 @@ unsafe fn paint(h: HWND) {
             fill(dc, RECT { left: lx + 1, top: cy - d + 1, right: lx + 2 * d - 1, bottom: cy + d - 1 }, c, 2 * d);
             lx += sc(30);
         }
+        hits.push((rc, Hit::Row(i))); // before the chips: a chip inside the row must win the hit test
         let mut label_c = p.text;
         match &r.kind {
             Kind::Radio(on) => {
@@ -685,7 +686,6 @@ unsafe fn paint(h: HWND) {
         }
         SelectObject(dc, f_body);
         text(dc, &r.label, RECT { left: lx, right: rx - hint_w, ..rc }, label_c, DT_LEFT);
-        hits.push((rc, Hit::Row(i)));
     }
     RestoreDC(dc, saved);
     let top = sc(TOP - 8); // rows scrolled under the title take no clicks
@@ -798,5 +798,19 @@ mod tests {
         for s in 0..sections().len() {
             assert!(unsafe { rows(s) }.iter().any(Row::live), "section {s} has nothing to change");
         }
+    }
+
+    /// A chip sits inside its row: the reverse scan must return the chip, or a click on a choice does nothing.
+    #[test]
+    fn a_chip_inside_a_row_wins_the_hit_test() {
+        let row = RECT { left: 0, top: 0, right: 100, bottom: 40 };
+        let chip = RECT { left: 60, top: 6, right: 90, bottom: 34 };
+        // paint records the row first and the chips after it
+        HITS.set(vec![(row, Hit::Row(3)), (chip, Hit::Chip(3, 1))]);
+        unsafe {
+            assert!(hit(70, 20) == Some(Hit::Chip(3, 1)));
+            assert!(hit(10, 20) == Some(Hit::Row(3)));
+        }
+        HITS.set(Vec::new());
     }
 }

@@ -1219,6 +1219,9 @@ thread_local! {
 
 /// Recreate cached app icons after the size changes so they remain crisp.
 unsafe fn reload_icons() {
+    // META holds the same HICONs EXE_ICONS owns: drop it first, or a window button would draw a freed icon until the
+    // 4 s cache expires, and the new size would not show at once.
+    META.with_borrow_mut(|m| m.clear());
     PINS.with_borrow_mut(|pins| {
         for pin in pins.iter_mut() {
             let icon = lnk_icon(&pin.lnk, &pin.target);
