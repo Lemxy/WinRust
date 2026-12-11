@@ -26,7 +26,7 @@
   <a href="https://discord.gg/5H4r7kBsxP">Discord</a>
 </p>
 
-<p align="center">English | <a href="README.ru.md">Русский</a> | <a href="README.ja.md">日本語</a> | <a href="README.pt-BR.md">Português (Brasil)</a> | <a href="README.zh.md">简体中文</a></p>
+<p align="center">English | <a href="README.ru.md">Русский</a> | <a href="README.ja.md">日本語</a> | <a href="README.pt-BR.md">Português (Brasil)</a> | <a href="README.zh.md">简体中文</a> | Français (UI)</p>
 
 ![The WinRust bar with its settings menu, Ruby theme](docs/screenshots/taskbar.webp)
 
@@ -74,7 +74,7 @@ If UAC asks for **another administrator's** password, the per-user settings (sta
 
 **Manual update:** download the new `WinRust.exe` from the releases page, run it as administrator and press **Update** on the Express card (it reinstalls what is installed and adds what is missing), or use Custom. An existing `rust-explorer` stays ticked. Your settings and the saved original Windows values stay.
 
-The installer is in English. Its corner holds a language drop-down — English, Русский, 日本語, Português (Brasil), 简体中文, Čeština (texts without a Czech translation show in English); the same list sits behind the gear on the bar (**Bar settings → Language**), and rust-settings has it on its Personalization page (**Interface language**). The choice is stored in `%ProgramData%\WinRust\lang.txt` (`en`, `ru`, `ja`, `pt`, `zh`, `cs`); every running WinRust program switches within a second, no restart needed (a window that builds some texts when it opens, such as menus or column headers, shows those in the new language the next time it opens).
+The installer opens in English. Its corner holds a language drop-down — English, Русский, 日本語, Português (Brasil), 简体中文, Čeština and Français (texts without a Czech or French translation show in English); the same list sits behind the gear on the bar (**Bar settings → Language**), and rust-settings has it on its Personalization page (**Interface language**). The choice is stored in `%ProgramData%\WinRust\lang.txt` (`en`, `ru`, `ja`, `pt`, `zh`, `cs`, `fr`); every running WinRust program switches within a second, no restart needed (a window that builds some texts when it opens, such as menus or column headers, shows those in the new language the next time it opens).
 
 ## Remove
 
@@ -163,7 +163,7 @@ What changed: the bar follows window events instead of listing every window twic
 
 - **Found a bug or want a feature?** [Open an issue](https://github.com/Lemxy/WinRust/issues/new). Say your Windows version and which plugins are installed; if the installer is involved, attach the end of `%ProgramData%\plugin-launcher\install.log`. English or Russian are both fine.
 - **Pull requests are welcome.** One fix or one feature per PR, built and tested (`cargo test --workspace`). Big PRs that mix many changes are hard to review and get closed.
-- **Translations** live in the code: the `t!` / `tf!` macros in `common/`. A new language means adding it there and to every text.
+- **Translations:** the French catalogs are under `translations/catalog/`. Use `python3 -B scripts/i18n_catalog.py --list` to inspect them, `--update COMPONENT/DOMAIN` to refresh one from Rust sources, and `--check` to validate freshness, duplicate translations, format placeholders, and French typography. After translating catalog entries, preview Rust changes with `python3 -B scripts/i18n_inject.py --dry-run`, then apply them with `--update`; the injection is idempotent and reports conflicting existing French strings instead of silently replacing them (`--force` explicitly permits replacement). `python3 -B scripts/i18n_typography.py --check` checks canonical French spacing. French installer strings live in `src/installer_fr.rs`; untranslated entries fall back to English. The `t!` / `tf!` macros in `common/` provide language selection for shared components.
 
 ---
 
@@ -175,17 +175,18 @@ src/            the installer (plugin-launcher.exe)
   main.rs         the plugin table PLUGINS: name, texts, install/uninstall pair, icon
   install/        what each plugin changes and how it is undone (one file per plugin)
   cli.rs, ui.rs   the command line and the window; both call the same install functions
-common/         winrust-common: language switch (t!/tf!: English, Russian, Japanese, Brazilian Portuguese), UI styles and palettes, reg.exe output parser, NTFS MFT reader
+common/         winrust-common: language switch (t!/tf!: English, Russian, Japanese, Brazilian Portuguese, Czech and French), UI styles and palettes, reg.exe output parser, NTFS MFT reader
 plugins/        sources of every plugin, each its own crate
 ReShell/        reshell (desktop hotkeys, topbar safety net), ships with topbar
 payload.txt     the exes embedded into the installer, and where the build puts them
 payload/        those exes once built (not in git)
-scripts/        build, update, release
+scripts/        build, update, release, i18n catalog/typography/injection tools
+translations/   27 component/domain catalogs (translations/catalog/)
 ```
 Everything is one cargo workspace (one `Cargo.lock`, every exe in `target\release`). `plugins/rust-search` and `plugins/chrome-rs` build separately because they need `panic = "unwind"` (see `Cargo.toml`).
 
-### Adding a language
-`t!("русский", "english", ja: "日本語", pt: "português", zh: "中文")` and `tf!(…)` return each text in the current language (without `ja:`/`pt:`/`zh:` those languages show the English one). The languages are the `Lang` enum in `common/src/lib.rs`.
+### Translation catalog
+Run `python3 -B scripts/i18n_catalog.py --list` to inspect the 27 component/domain catalogs under `translations/catalog/<component>/<domain>.json` and their entry counts. The explicit source mapping keeps each catalog focused; `common/` is excluded because its macro strings are documentation examples and tests. To refresh a catalog after source changes, run `python3 -B scripts/i18n_catalog.py --update installer/ui` (replace `installer/ui` with the desired component/domain); first-seen order is preserved and obsolete entries are reported. Translate the `french` values, then run `python3 -B scripts/i18n_catalog.py --check` to validate extraction freshness, consistent translations for duplicate English strings, format placeholders, and canonical French typography. You can also run `python3 -B scripts/i18n_typography.py --check` for the typography check or `python3 -B -m unittest discover -s tests -v` for the Python tests. Preview source updates with `python3 -B scripts/i18n_inject.py --dry-run`, then apply them with `python3 -B scripts/i18n_inject.py --update`; injection preserves conflicting existing translations unless `--force` is explicitly supplied and repeated updates are idempotent. Finally, verify Rust with `cargo check --target x86_64-pc-windows-msvc`. The installer’s French translations live in `src/installer_fr.rs`, and missing translations fall back to English.
 
 ### Build
 Needs Windows x64, Rust stable (1.85+) with the MSVC toolchain.

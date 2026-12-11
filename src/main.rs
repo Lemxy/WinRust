@@ -8,11 +8,24 @@
 #[macro_use]
 extern crate winrust_common;
 use winrust_common as i18n;
+
+macro_rules! it {
+    ($ru:expr, $en:expr, ja: $ja:expr, pt: $pt:expr, zh: $zh:expr $(,)?) => {
+        if i18n::lang!() == i18n::Lang::Fr {
+            crate::installer_fr::translate($en).unwrap_or($en)
+        } else {
+            t!($ru, $en, ja: $ja, pt: $pt, zh: $zh)
+        }
+    };
+}
+
 mod cli;
 mod install;
+mod installer_fr;
 mod selection;
 mod ui;
 mod update;
+
 use {cli::*, install::*, selection::*, ui::*, update::*};
 use std::{
     cell::Cell,
@@ -63,7 +76,11 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 struct Tr(&'static str, &'static str, &'static str, &'static str, &'static str);
 impl Tr {
     fn get(&self) -> &'static str {
-        t!(self.0, self.1, ja: self.2, pt: self.3, zh: self.4)
+        if i18n::lang!() == i18n::Lang::Fr {
+            crate::installer_fr::translate(self.1).unwrap_or(self.1)
+        } else {
+            t!(self.0, self.1, ja: self.2, pt: self.3, zh: self.4)
+        }
     }
 }
 
