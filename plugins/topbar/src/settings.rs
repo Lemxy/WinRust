@@ -630,6 +630,7 @@ unsafe fn paint(h: HWND) {
             fill(dc, RECT { left: lx + 1, top: cy - d + 1, right: lx + 2 * d - 1, bottom: cy + d - 1 }, c, 2 * d);
             lx += sc(30);
         }
+        hits.push((rc, Hit::Row(i))); // before the chips: the last hit pushed wins, so a chip must come after its row
         let mut label_c = p.text;
         match &r.kind {
             Kind::Radio(on) => {
@@ -685,7 +686,6 @@ unsafe fn paint(h: HWND) {
         }
         SelectObject(dc, f_body);
         text(dc, &r.label, RECT { left: lx, right: rx - hint_w, ..rc }, label_c, DT_LEFT);
-        hits.push((rc, Hit::Row(i)));
     }
     RestoreDC(dc, saved);
     let top = sc(TOP - 8); // rows scrolled under the title take no clicks
