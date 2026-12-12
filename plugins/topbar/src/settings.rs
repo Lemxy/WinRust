@@ -107,6 +107,7 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
     use i18n::style::Style::*;
     match s {
         Normal => t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "正常"),
+        Light => t!("Светлый", "Light", ja: "ライト", pt: "Claro", zh: "浅色"),
         Terminal => t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端"),
         Dock => t!("Плавающий док", "Floating dock", ja: "フローティング ドック", pt: "Dock flutuante", zh: "悬浮停靠"),
         Tiling => t!("Тайлинг", "Tiling", ja: "タイル表示", pt: "Lado a lado", zh: "平铺"),
@@ -146,9 +147,28 @@ pub(crate) unsafe fn relook(moved: bool) {
     InvalidateRect(bar, null(), 0);
 }
 
-/// Bar transparency (the window is layered; 100 % = opaque).
+thread_local! {
+    static PER_PIXEL: RefCell<std::collections::HashSet<isize>> = RefCell::new(std::collections::HashSet::new());
+}
+
+/// Bar transparency (100 % = opaque attribute mode; <100 % = per-pixel alpha via UpdateLayeredWindow so icons stay opaque).
 pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
-    SetLayeredWindowAttributes(hwnd, 0, (255 * i18n::style::bar_opacity() as u32 / 100) as u8, LWA_ALPHA);
+    let want_per_pixel = i18n::style::bar_opacity() < 100;
+    let changed = PER_PIXEL.with_borrow_mut(|s| {
+        let was = s.contains(&(hwnd as isize));
+        if want_per_pixel { s.insert(hwnd as isize); } else { s.remove(&(hwnd as isize)); }
+        was != want_per_pixel
+    });
+    if changed {
+        // Switching between SetLayeredWindowAttributes and UpdateLayeredWindow on an existing HWND requires resetting WS_EX_LAYERED.
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
+    }
+    if !want_per_pixel {
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    }
+    InvalidateRect(hwnd, null(), 0);
 }
 
 fn pct(v: impl std::fmt::Display) -> String {
@@ -160,9 +180,20 @@ unsafe fn rows(s: usize) -> Vec<Row> {
     use i18n::style::{self as st, ALL, PALS, Side, Theme};
     match s {
         0 => {
-            let mut v = vec![head(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题"))];
+            let modes = [
+                (st::ColorMode::Manual, t!("Вручную", "Manual", ja: "手動", pt: "Manual", zh: "手动").to_string()),
+                (st::ColorMode::System, t!("Как в системе", "Follow system", ja: "システムに従う", pt: "Seguir o sistema", zh: "跟随系统").to_string()),
+                (st::ColorMode::Schedule, t!("День / ночь", "Day / Night", ja: "昼 / 夜", pt: "Dia / Noite", zh: "日出日落").to_string()),
+            ];
+            let mut v = vec![
+                head(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题")),
+                choice(t!("Режим темы", "Color mode", ja: "カラー モード", pt: "Modo de cor", zh: "外观模式"), &modes, st::color_mode(), |m| {
+                    st::set_color_mode(m);
+                    relook(false);
+                }),
+            ];
             for (k, &s) in ALL.iter().enumerate() {
-                v.push(radio(style_name(s), s == style(), move || {
+                v.push(radio(style_name(s), s == st::base_style(), move || {
                     st::set_style(s);
                     relook(false);
                 }).swatch(PALS[k].accent).hint(if s.beta() { "BETA" } else { "" }));
@@ -236,6 +267,11 @@ unsafe fn rows(s: usize) -> Vec<Row> {
         }
         2 => {
             let sides: Vec<_> = [Side::Bottom, Side::Top, Side::Left, Side::Right].into_iter().map(|s| (s, side_name(s).to_string())).collect();
+            let hides = [
+                (st::AutoHide::Off, t!("Выкл", "Off", ja: "オフ", pt: "Desligado", zh: "关闭").to_string()),
+                (st::AutoHide::Smart, t!("При развёрнутом окне", "When maximized", ja: "最大化時", pt: "Ao maximizar", zh: "全屏/最大化时").to_string()),
+                (st::AutoHide::Always, t!("Всегда", "Always", ja: "常に", pt: "Sempre", zh: "始终隐藏").to_string()),
+            ];
             let delays: Vec<_> = [500u32, 1000, 2000, 5000].into_iter().map(|ms| (ms, tf!("{} с", "{} s", ja: "{} 秒", pt: "{} s", zh: "{} 秒", ms as f32 / 1000.0))).collect();
             let sizes: Vec<_> = (0..3u8).map(|n| (n, size_name(n).to_string())).collect();
             let icons: Vec<_> = [50u8, 60, 70, 80, 90, 100].into_iter().map(|v| (v, pct(v))).collect();
@@ -246,8 +282,8 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     st::set_side(s);
                     relook(true);
                 }),
-                toggle(t!("Прятать панель, пока она не нужна", "Hide the bar until needed", ja: "必要なときだけバーを表示", pt: "Esconder a barra até ser necessária", zh: "不用时隐藏任务栏"), st::autohide(), || {
-                    st::set_autohide(!st::autohide()); // the reserved strip comes or goes with it
+                choice(t!("Прятать панель", "Auto-hide bar", ja: "バーを自動的に隠す", pt: "Ocultar a barra", zh: "自动隐藏任务栏"), &hides, st::autohide_mode(), |m| {
+                    st::set_autohide_mode(m); // the reserved strip comes or goes with it
                     relook(true);
                 }),
                 choice(t!("Прятать, если включено, через", "When hiding is on, hide after", ja: "自動的に隠すまでの時間", pt: "Com ocultação ativa, esconder após", zh: "启用隐藏时，延迟"), &delays, match crate::opt(Opt::HideDelay) { 0 => 2000, v => v }, |ms| {
@@ -611,6 +647,8 @@ unsafe fn paint(h: HWND) {
             text(dc, &r.label, RECT { left: cl + sc(4), top: rc.bottom - sc(30), right: crt, bottom: rc.bottom - sc(6) }, p.dim, DT_LEFT);
             continue;
         }
+        // Push Row BEFORE Choice chips so reverse hit-testing prefers the chip over the whole row.
+        hits.push((rc, Hit::Row(i)));
         if i > 0 && rs[i - 1].live() {
             fill(dc, RECT { left: cl + sc(16), top: rc.top, right: crt - sc(16), bottom: rc.top + 1 }, line, 0);
         }
@@ -685,11 +723,15 @@ unsafe fn paint(h: HWND) {
         }
         SelectObject(dc, f_body);
         text(dc, &r.label, RECT { left: lx, right: rx - hint_w, ..rc }, label_c, DT_LEFT);
-        hits.push((rc, Hit::Row(i)));
     }
     RestoreDC(dc, saved);
     let top = sc(TOP - 8); // rows scrolled under the title take no clicks
     hits.retain(|(r, h)| matches!(h, Hit::Side(_)) || r.bottom > top);
+    for (r, h) in &mut hits {
+        if !matches!(h, Hit::Side(_)) {
+            r.top = r.top.max(top);
+        }
+    }
     HITS.set(hits);
     BitBlt(wdc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
@@ -756,6 +798,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WIN.set(null_mut());
             HITS.set(Vec::new());
         }
+        0x02E0 /* WM_DPICHANGED */ => {
+            SCALE.set((wp & 0xFFFF) as f32 / 96.0);
+            let rc = &*(lp as *const RECT);
+            SetWindowPos(h, null_mut(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(h, null(), 0);
+        }
         m if m == i18n::style::msg() => {
             i18n::style::reload(); // the bar's own window procedure may not have run yet
             SetWindowTextW(h, wide(title()).as_ptr());
@@ -798,5 +846,15 @@ mod tests {
         for s in 0..sections().len() {
             assert!(unsafe { rows(s) }.iter().any(Row::live), "section {s} has nothing to change");
         }
+    }
+
+    #[test]
+    fn choice_chips_win_hit_test_over_row() {
+        let row = RECT { left: 248, top: 120, right: 800, bottom: 164 };
+        let chip = RECT { left: 620, top: 128, right: 690, bottom: 156 };
+        HITS.set(vec![(row, Hit::Row(1)), (chip, Hit::Chip(1, 2))]);
+        assert!(matches!(unsafe { hit(650, 140) }, Some(Hit::Chip(1, 2))));
+        assert!(matches!(unsafe { hit(300, 140) }, Some(Hit::Row(1))));
+        HITS.set(Vec::new());
     }
 }

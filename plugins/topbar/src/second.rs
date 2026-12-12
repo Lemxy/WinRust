@@ -96,12 +96,25 @@ pub(crate) unsafe fn update(main: HWND) {
     let covered = fg_covers(main).map(|m| [m.left, m.top, m.right, m.bottom]);
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
+    let fg = GetForegroundWindow();
+    let fg_mon = if !fg.is_null() && IsIconic(fg) == 0 && !is_desktop_window(fg) && !bars().iter().any(|b| b.0 == fg) && fg != main {
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        (GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) != 0).then_some([mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom])
+    } else {
+        None
+    };
     for (w, m) in list {
         let shown = IsWindowVisible(w) != 0;
         let b = bar_rect(m, height(), at_top());
         let edge = if at_top() { pt.y <= m[1] } else { pt.y >= m[3] - 1 };
         let over = pt.x >= b[0] && pt.x < b[2] && (edge || (shown && pt.y >= b[1] && pt.y < b[3]));
-        let show = covered != Some(m) && (!i18n::style::autohide() || over || fly::any_open());
+        let want_hide = match i18n::style::autohide_mode() {
+            i18n::style::AutoHide::Always => true,
+            i18n::style::AutoHide::Smart => fg_mon == Some(m) && window_covers_bar(fg, b[0], b[1], b[2] - b[0], b[3] - b[1]),
+            i18n::style::AutoHide::Off => false,
+        };
+        let show = covered != Some(m) && (!want_hide || over || fly::any_open());
         if show != shown {
             if show {
                 SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -253,7 +266,9 @@ unsafe fn paint(hwnd: HWND) {
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
+    let dc = CreateCompatibleDC(wdc);
+    let per_pixel = i18n::style::bar_opacity() < 100;
+    let (bmp, bits) = if per_pixel { create_dib(dc, cr.right, cr.bottom) } else { (CreateCompatibleBitmap(wdc, cr.right, cr.bottom), null_mut()) };
     let old = SelectObject(dc, bmp);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, _, f_bold] = bar_fonts();
@@ -261,6 +276,7 @@ unsafe fn paint(hwnd: HWND) {
     fill(dc, cr, pal().bg, 0);
     let edge = if at_top() { cr.bottom - 1 } else { 0 };
     fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
+    let bg_snap = if per_pixel { snapshot_bg(bits, cr.right, cr.bottom) } else { Vec::new() };
 
     let (top, bot) = (sc(4), cr.bottom - sc(4));
     let mid = (top + bot) / 2;
@@ -337,7 +353,7 @@ unsafe fn paint(hwnd: HWND) {
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
 
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+    present_layered(hwnd, wdc, dc, bits, &bg_snap, cr);
     SelectObject(dc, of);
     SelectObject(dc, old);
     DeleteObject(bmp);
