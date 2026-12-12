@@ -41,6 +41,30 @@ pub fn utf8_console() {
     }
 }
 
+/// Decodes child-process bytes as UTF-8 first, falling back to the Windows ANSI code page (e.g. CP936 on Chinese Windows).
+pub fn decode_ansi(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
+    if bytes.is_empty() {
+        return String::new();
+    }
+    unsafe {
+        let len = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0);
+        if len <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut w = vec![0u16; len as usize];
+        let got = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), bytes.len() as i32, w.as_mut_ptr(), len);
+        if got <= 0 {
+            String::from_utf8_lossy(bytes).into_owned()
+        } else {
+            String::from_utf16_lossy(&w[..got as usize])
+        }
+    }
+}
+
 /// The installed rust-explorer.
 pub fn file_manager() -> Option<PathBuf> {
     std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file())

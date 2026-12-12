@@ -2229,6 +2229,37 @@ unsafe fn tray_in_use() -> bool {
     IsWindowVisible(TRAYFLY.get()) != 0 || IsWindowVisible(FindWindowW(wide("#32768").as_ptr(), null())) != 0
 }
 
+unsafe fn is_desktop_window(w: HWND) -> bool {
+    let mut cls = [0u16; 32];
+    let n = GetClassNameW(w, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+    let name = String::from_utf16_lossy(&cls[..n]);
+    matches!(name.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd")
+}
+
+pub(crate) unsafe fn window_covers_bar(w: HWND, bx: i32, by: i32, bw: i32, bh: i32) -> bool {
+    if IsZoomed(w) != 0 {
+        return true;
+    }
+    let mut wr: RECT = zeroed();
+    if GetWindowRect(w, &mut wr) == 0 {
+        return false;
+    }
+    wr.right > bx && wr.left < bx + bw && wr.bottom > by && wr.top < by + bh
+}
+
+unsafe fn smart_hide_covered(bar: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if fg.is_null() || IsIconic(fg) != 0 || fg == bar || fly::any_open() || is_desktop_window(fg) {
+        return false;
+    }
+    if MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY) {
+        return false;
+    }
+    let (bx, bw) = if vert() { (bar_x(), bar_h()) } else { bar_x_w() };
+    let (by, bh) = if vert() { (0, GetSystemMetrics(SM_CYSCREEN)) } else { (bar_top(), bar_h()) };
+    window_covers_bar(fg, bx, by, bw, bh)
+}
+
 unsafe fn fs_update(hwnd: HWND) {
     second::update(hwnd);
     let fs = fs_settled(fullscreen_now(hwnd));
@@ -2243,10 +2274,15 @@ unsafe fn fs_update(hwnd: HWND) {
     let over = if vert() {
         if i18n::style::side() == i18n::style::Side::Left { pt.x <= 0 || (pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x >= sw - 1 || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0) }
     } else if at_top() { pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) };
-    if fs || !(i18n::style::autohide() || dock_covered()) || fly::any_open() || over || tray_in_use() {
+    let auto_hide = match i18n::style::autohide_mode() {
+        i18n::style::AutoHide::Always => true,
+        i18n::style::AutoHide::Smart => smart_hide_covered(hwnd),
+        i18n::style::AutoHide::Off => dock_covered(),
+    };
+    if fs || !auto_hide || fly::any_open() || over || tray_in_use() {
         DESK_T.set(now);
     }
-    let desk = !fs && now.saturating_sub(DESK_T.get()) >= match opt(Opt::HideDelay) { 0 => 2000, ms => ms as u64 }; // #321
+    let desk = !fs && auto_hide && now.saturating_sub(DESK_T.get()) >= match opt(Opt::HideDelay) { 0 => 2000, ms => ms as u64 }; // #321
     if DESK_HIDE.swap(desk, Relaxed) != desk {
         bar_anim(hwnd);
     }
@@ -2260,7 +2296,7 @@ unsafe fn fs_update(hwnd: HWND) {
     }
     // the 250 ms watch is only needed while the pointer decides (auto-hide, dock, bar away); otherwise
     // the foreground event, ABN_FULLSCREENAPP and the 1 s tick call this
-    let poll = i18n::style::autohide() || dock() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
+    let poll = i18n::style::autohide_mode() != i18n::style::AutoHide::Off || dock() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
     if FS_POLL.replace(poll) != poll {
         if poll {
             SetTimer(hwnd, 3, 250, None);
@@ -2295,7 +2331,7 @@ unsafe fn dock_covered() -> bool {
 
 /// A bar that should be on screen but is hidden or off its edge (a late display change at boot) is put back (#287).
 unsafe fn keep_in_place(hwnd: HWND) {
-    if FULLSCREEN.load(Relaxed) || i18n::style::autohide() {
+    if FULLSCREEN.load(Relaxed) || DESK_HIDE.load(Relaxed) || i18n::style::autohide_mode() == i18n::style::AutoHide::Always {
         return;
     }
     if BAR_P.get() < 1.0 {
@@ -2721,6 +2757,77 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
     fonts
 }
 
+pub(crate) unsafe fn create_dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {
+    let mut bmi: BITMAPINFO = zeroed();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w.max(1);
+    bmi.bmiHeader.biHeight = -h.max(1);
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut std::ffi::c_void = null_mut();
+    let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    (bmp, bits as *mut u32)
+}
+
+pub(crate) fn composite_pixel(bg_px: u32, fg_px: u32, bg_a: u8) -> u32 {
+    let bg = bg_px & 0x00FF_FFFF;
+    let fg_rgb = fg_px & 0x00FF_FFFF;
+    let fg_a = (fg_px >> 24) as u32;
+    let a = bg_a as u32;
+    if fg_a == 0 {
+        if fg_rgb == bg {
+            let r = ((bg >> 16) & 255) * a / 255;
+            let g = ((bg >> 8) & 255) * a / 255;
+            let b = (bg & 255) * a / 255;
+            return (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        return 0xFF00_0000 | fg_rgb;
+    }
+    let out_a = fg_a + a * (255 - fg_a) / 255;
+    let ch = |shift: u32| -> u32 {
+        let fc = ((fg_rgb >> shift) & 255) as i32;
+        let bc = ((bg >> shift) & 255) as i32;
+        let sub = bc * (255 - fg_a as i32) * (255 - a as i32) / (255 * 255);
+        (fc - sub).clamp(0, out_a as i32) as u32
+    };
+    (out_a << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+pub(crate) unsafe fn snapshot_bg(bits: *mut u32, w: i32, h: i32) -> Vec<u32> {
+    if bits.is_null() {
+        return Vec::new();
+    }
+    GdiFlush();
+    let len = (w.max(1) * h.max(1)) as usize;
+    let s = std::slice::from_raw_parts_mut(bits, len);
+    for p in s.iter_mut() {
+        *p &= 0x00FF_FFFF;
+    }
+    s.to_vec()
+}
+
+pub(crate) unsafe fn present_layered(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: &[u32], cr: RECT) {
+    let opacity = i18n::style::bar_opacity();
+    if opacity >= 100 || bits.is_null() {
+        BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+        return;
+    }
+    GdiFlush();
+    let bg_a = (255u32 * opacity as u32 / 100) as u8;
+    let s = std::slice::from_raw_parts_mut(bits, bg.len());
+    for (dst, &bpx) in s.iter_mut().zip(bg.iter()) {
+        *dst = composite_pixel(bpx, *dst, bg_a);
+    }
+    let mut wr: RECT = zeroed();
+    GetWindowRect(hwnd, &mut wr);
+    let mut pt_dst = POINT { x: wr.left, y: wr.top };
+    let mut pt_src = POINT { x: 0, y: 0 };
+    let mut sz = SIZE { cx: cr.right, cy: cr.bottom };
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    UpdateLayeredWindow(hwnd, null_mut(), &mut pt_dst, &mut sz, dc, &mut pt_src, 0, &blend, ULW_ALPHA);
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
@@ -2728,10 +2835,13 @@ unsafe fn paint(hwnd: HWND) {
     GetClientRect(hwnd, &mut cr);
     let h = cr.bottom;
     BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, h));
+    let dc = CreateCompatibleDC(wdc);
+    let per_pixel = i18n::style::bar_opacity() < 100;
+    let (bmp, bits) = if per_pixel { create_dib(dc, cr.right, h) } else { (CreateCompatibleBitmap(wdc, cr.right, h), null_mut()) };
     let old = SelectObject(dc, bmp);
     // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
     BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+    let bg_snap = if per_pixel { snapshot_bg(bits, cr.right, h) } else { Vec::new() };
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -2869,7 +2979,7 @@ unsafe fn paint(hwnd: HWND) {
     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
     }
 
-    BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
+    present_layered(hwnd, wdc, dc, bits, &bg_snap, cr);
     SelectObject(dc, of);
     SelectObject(dc, old);
     DeleteObject(bmp);
@@ -3407,7 +3517,20 @@ unsafe fn start_menu() {
             "!taskview" => keys(&[VK_LWIN, VK_TAB]), // virtual desktops (#83)
             "!lock" => quiet(Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"])),
             "!sleep" => fly::sleep_now(),
-            "!hibernate" => quiet(Command::new("shutdown").arg("/h")),
+            "!hibernate" => {
+                thread::spawn(|| unsafe {
+                    if !winrust_common::power::hibernate_now() {
+                        let msg = t!(
+                            "Гибернация отключена в Windows.\nВыполните от имени администратора:\npowercfg /h on",
+                            "Hibernation is disabled in Windows.\nRun as administrator:\npowercfg /h on",
+                            ja: "Windows で休止状態が無効になっています。\n管理者として実行してください:\npowercfg /h on",
+                            pt: "A hibernação está desativada no Windows.\nExecute como administrador:\npowercfg /h on",
+                            zh: "Windows 已禁用休眠功能。\n请以管理员身份运行：\npowercfg /h on"
+                        );
+                        MessageBoxW(null_mut(), wide(msg).as_ptr(), wide("WinRust").as_ptr(), MB_OK | MB_ICONINFORMATION);
+                    }
+                });
+            }
             "!restart" => quiet(Command::new("shutdown").args(["/r", "/t", "0"])),
             "!shutdown" => quiet(Command::new("shutdown").args(["/s", "/t", "0"])),
             _ => open(&wide(to)),
@@ -3931,7 +4054,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 press(h);
             }
             if h == NONE && msg == WM_RBUTTONDOWN {
-                fly::context_menu(x); // right click on an empty spot
+                fly::context_menu(x + if vert() { 0 } else { bar_x_w().0 }); // right click on an empty spot
             } else if h >= 1 && msg == WM_RBUTTONDOWN {
                 app_menu(hwnd, h);
             } else {
@@ -4396,5 +4519,20 @@ mod monitor_tests {
         let got: Vec<(isize, usize)> = out.iter().map(|b| (b.mon, b.wins.len())).collect();
         assert_eq!(primary, 3); // Start, the idle pin, the loose app
         assert_eq!(got, [(0, 0), (0, 0), (0, 1), (2, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn per_pixel_opacity_preserves_opaque_fg_and_dims_bg() {
+        let bg = 0x0064_3210; // RGB (100, 50, 16)
+        // Untouched background pixel gets premultiplied by ~50% (128/255)
+        let bg_out = super::composite_pixel(bg, bg, 128);
+        assert_eq!(bg_out >> 24, 128);
+        assert_eq!((bg_out >> 16) & 255, 100 * 128 / 255);
+        // GDI text/shape pixel (differs from bg, alpha=0) becomes 100% opaque
+        let fg = 0x00FF_FFFF;
+        assert_eq!(super::composite_pixel(bg, fg, 128), 0xFFFF_FFFF);
+        // Icon pixel with alpha=255 stays 100% opaque
+        let icon = 0xFF10_2030;
+        assert_eq!(super::composite_pixel(bg, icon, 128), 0xFF10_2030);
     }
 }

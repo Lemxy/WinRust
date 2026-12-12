@@ -113,6 +113,27 @@ const ROWS: usize = 10;
 /// The app list starts under the store banner, or in its place (#352).
 fn list_y() -> i32 { if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 } }
 
+fn start_grid_n(total: usize) -> usize {
+    if !QUERY.with_borrow(|q| q.is_empty()) {
+        return 0;
+    }
+    let pinned = PINNED.lock().unwrap().len();
+    pinned.min(10).min(total)
+}
+
+fn start_layout(total: usize) -> (usize, i32, i32, usize) {
+    let grid_n = start_grid_n(total);
+    let y0 = list_y();
+    if grid_n == 0 {
+        return (0, y0, y0, ROWS);
+    }
+    let grid_rows = grid_n.div_ceil(5) as i32;
+    let all_head_y = y0 + 26 + grid_rows * 78 + 4;
+    let apps_y = all_head_y + 28;
+    let rows = ((578 - apps_y) / 40).max(1) as usize;
+    (grid_n, all_head_y, apps_y, rows)
+}
+
 thread_local! {
     static FLY: Cell<Option<Kind>> = const { Cell::new(None) };
     static FH: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -953,7 +974,19 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
         Kind::Start => {
             let f = filtered();
             let s = SCROLL.get();
-            let mut v: Vec<_> = (0..ROWS).filter(|i| s + i < f.len()).map(|i| (r(12, list_y() + 40 * i as i32, w - 12, list_y() + 40 * (i as i32 + 1)), Act::App(s + i))).collect();
+            let (grid_n, _, apps_y, rows) = start_layout(f.len());
+            let y0 = list_y();
+            let mut v: Vec<_> = (0..grid_n)
+                .map(|i| {
+                    let (col, row) = ((i % 5) as i32, (i / 5) as i32);
+                    let (tx, ty) = (20 + col * 106, y0 + 26 + row * 78);
+                    (r(tx, ty, tx + 96, ty + 72), Act::App(i))
+                })
+                .collect();
+            v.extend((0..rows).filter(|row| grid_n + s + row < f.len()).map(|row| {
+                let ry = apps_y + 40 * row as i32;
+                (r(12, ry, w - 12, ry + 40), Act::App(grid_n + s + row))
+            }));
             if crate::opt(crate::Opt::NoStore) == 0 {
                 v.push((r(20, 66, w - 20, 118), Act::Store));
             }
@@ -2047,6 +2080,16 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 text(dc, "›", RECT { left: sr.right - sc(36), right: sr.right - sc(12), ..sr }, pal().dim, DT_CENTER);
             }
             let f = filtered();
+            let (grid_n, all_head_y, _, _) = start_layout(f.len());
+            if grid_n > 0 {
+                SelectObject(dc, f_small);
+                text(dc, t!("Закреплено", "Pinned", ja: "ピン留め済み", pt: "Fixado", zh: "已固定"), r(24, list_y(), w - 24, list_y() + 22), pal().dim, DT_LEFT);
+                if f.len() > grid_n {
+                    fill(dc, r(20, all_head_y, w - 20, all_head_y + 1), pal().line, 0);
+                    text(dc, t!("Все приложения", "All apps", ja: "すべてのアプリ", pt: "Todos os apps", zh: "所有应用"), r(24, all_head_y + 4, w - 24, all_head_y + 26), pal().dim, DT_LEFT);
+                }
+                SelectObject(dc, f_txt);
+            }
             if f.is_empty() {
                 if q.is_empty() {
                     text(dc, t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有"), r(24, list_y(), w - 24, list_y() + 30), pal().text, DT_LEFT);
@@ -2073,16 +2116,31 @@ unsafe fn paint(hw: HWND, k: Kind) {
                             BUSY.set(BUSY.get() || pulse > 0.0);
                             fill(dc, *rc, mix(if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().accent, 0.45 * pulse), sc(8));
                         }
-                        g(*a, *rc, if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, if sel { mix(pal().hover, pal().accent, 0.18) } else { pal().hover }, sc(8));
-                        if sel {
-                            fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, pal().accent, sc(3));
-                        }
                         let ic = ICONS.with_borrow_mut(|m| {
                             *m.entry(app.1.clone()).or_insert_with(|| {
                                 let t = lnk_target(&app.1);
                                 lnk_icon(&app.1, &t)
                             })
                         });
+                        if i < grid_n {
+                            let base_bg = if sel { mix(pal().bg, pal().accent, 0.14) } else { mix(pal().bg, pal().text, 0.04) };
+                            g(*a, *rc, base_bg, if sel { mix(pal().hover, pal().accent, 0.18) } else { pal().hover }, sc(10));
+                            if sel {
+                                fill(dc, RECT { left: rc.left + sc(24), top: rc.bottom - sc(3), right: rc.right - sc(24), bottom: rc.bottom }, pal().accent, sc(3));
+                            }
+                            if !ic.is_null() {
+                                let isz = icon_px();
+                                DrawIconEx(dc, (rc.left + rc.right - isz) / 2, rc.top + sc(12), ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                            }
+                            SelectObject(dc, f_small);
+                            text(dc, &app.0, RECT { left: rc.left + sc(4), top: rc.top + sc(14) + icon_px(), right: rc.right - sc(4), bottom: rc.bottom - sc(4) }, pal().text, DT_CENTER);
+                            SelectObject(dc, f_txt);
+                            continue;
+                        }
+                        g(*a, *rc, if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, if sel { mix(pal().hover, pal().accent, 0.18) } else { pal().hover }, sc(8));
+                        if sel {
+                            fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, pal().accent, sc(3));
+                        }
                         let id = wstr(&app.1);
                         let folder = id.strip_prefix(GROUP);
                         if folder.is_some() {
@@ -2272,7 +2330,12 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let up = (wp >> 16) as i16 > 0;
             match k {
                 Kind::Quick => add_volume(if up { 2 } else { -2 }),
-                Kind::Start => SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(ROWS)) }),
+                Kind::Start => {
+                    let n = filtered().len();
+                    let (grid_n, _, _, rows) = start_layout(n);
+                    let max_s = n.saturating_sub(grid_n + rows);
+                    SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(max_s) });
+                }
                 _ => {}
             }
             InvalidateRect(hw, null(), 0);
@@ -2283,7 +2346,13 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if n > 0 {
                 let s = if wp == VK_DOWN as usize { (SEL.get() + 1).min(n - 1) } else { SEL.get().saturating_sub(1) };
                 SEL.set(s);
-                SCROLL.set(SCROLL.get().min(s).max((s + 1).saturating_sub(ROWS)));
+                let (grid_n, _, _, rows) = start_layout(n);
+                if s < grid_n {
+                    SCROLL.set(0);
+                } else {
+                    let li = s - grid_n;
+                    SCROLL.set(SCROLL.get().min(li).max((li + 1).saturating_sub(rows)));
+                }
                 InvalidateRect(hw, null(), 0);
             }
         }

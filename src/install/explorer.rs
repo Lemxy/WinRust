@@ -1,8 +1,8 @@
 //! rust-explorer: the file manager that replaces Explorer as folder handler and (with rs-shell) as the shell.
 use crate::*;
 use windows_sys::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_DWORD,
-    RegCloseKey, RegDeleteValueW, RegFlushKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegFlushKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 
 mod dword_snapshot;
@@ -74,9 +74,13 @@ fn trim_write((key, name): Dword<'_>, value: u32) -> Result<(), String> {
     let subkey = trim_subkey(key);
     let value_name = wide(name);
     let mut handle = null_mut();
-    // Open an existing key so a removed service is not recreated during uninstall.
+    // Open an existing key so a removed service is not recreated during uninstall; create RX_STATE if missing.
     let code = unsafe {
-        RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &mut handle)
+        if key == RX_STATE {
+            RegCreateKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, null_mut(), REG_OPTION_NON_VOLATILE, KEY_QUERY_VALUE | KEY_SET_VALUE, null_mut(), &mut handle, null_mut())
+        } else {
+            RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &mut handle)
+        }
     };
     if code != ERROR_SUCCESS {
         return Err(trim_registry_error(key, name, code));
@@ -403,8 +407,13 @@ pub(crate) fn rx_install() -> Result<(), String> {
         for k in RX_FOLDERS {
             let key = i18n::reg::for_user(k, sid);
             let c = format!(r"{key}\command");
-            run("reg", &["add", &c, "/ve", "/t", "REG_SZ", "/d", &format!("\"{}\" \"%1\"", fm.display()), "/f"])?;
-            run("reg", &["add", &c, "/v", "DelegateExecute", "/t", "REG_SZ", "/d", "", "/f"])?;
+            let cmd = format!("\"{}\" \"%1\"", fm.display());
+            if !i18n::reg::set_sz(&c, "", &cmd) {
+                run("reg", &["add", &c, "/ve", "/t", "REG_SZ", "/d", &cmd, "/f"])?;
+            }
+            if !i18n::reg::set_sz(&c, "DelegateExecute", "") {
+                run("reg", &["add", &c, "/v", "DelegateExecute", "/t", "REG_SZ", "/d", "", "/f"])?;
+            }
         }
         // A logon task starts the overlay right at sign-in; Explorer runs the Run key only after its own startup delay (~20 s of
         // plain Windows on screen). Limited run level: the shell side must never run elevated. Fallback: the Run key.
@@ -414,9 +423,14 @@ pub(crate) fn rx_install() -> Result<(), String> {
             let _ = run("reg", &["delete", RUN_KEY, "/v", "rs-overlay", "/f"]);
         } else {
             WARN.lock().unwrap().push(t!("задача rs-overlay не создана: запуск через Run, с задержкой Windows", "rs-overlay task was not created: it starts via Run, with a Windows startup delay", ja: "rs-overlay タスクを作成できませんでした: Windows の起動遅延付きで Run 経由で起動します", pt: "a tarefa rs-overlay não foi criada: ela inicia pelo Run, com o atraso de inicialização do Windows", zh: "rs-overlay 计划任务未创建：它将通过 Run 启动，会有 Windows 启动延迟").into());
-            run("reg", &["add", RUN_KEY, "/v", "rs-overlay", "/t", "REG_SZ", "/d", &format!("\"{}\" --overlay", sh.display()), "/f"])?;
+            let run_cmd = format!("\"{}\" --overlay", sh.display());
+            if !i18n::reg::set_sz(&i18n::reg::for_user(RUN_KEY, sid), "rs-overlay", &run_cmd) {
+                run("reg", &["add", RUN_KEY, "/v", "rs-overlay", "/t", "REG_SZ", "/d", &run_cmd, "/f"])?;
+            }
         }
-        run("reg", &["add", RX_SWITCH, "/v", "ReplaceExplorer", "/t", "REG_DWORD", "/d", "1", "/f"])?;
+        if !i18n::reg::set_dword(&i18n::reg::for_user(RX_SWITCH, sid), "ReplaceExplorer", 1) {
+            run("reg", &["add", RX_SWITCH, "/v", "ReplaceExplorer", "/t", "REG_DWORD", "/d", "1", "/f"])?;
+        }
         if first_setup || has_snapshot {
             trim_write(AUTO_RESTART_SHELL.target, 0)?;
         } else {

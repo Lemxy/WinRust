@@ -9,6 +9,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, PostMessageW, 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Style {
     Normal,
+    Light,    // clean light look, paired with Normal for automatic Dark/Light switching
     Terminal, // monospace, green on black, square corners
     Dock,     // the bar is a floating pill in the middle
     Tiling,   // a thin status strip at the top, windows side by side
@@ -18,12 +19,13 @@ pub enum Style {
     Win7,     // BETA: Aero-like glass blue
 }
 
-pub const ALL: [Style; 8] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7];
+pub const ALL: [Style; 9] = [Style::Normal, Style::Light, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7];
 
 impl Style {
     pub fn name(self) -> &'static str {
         match self {
             Style::Normal => "normal",
+            Style::Light => "light",
             Style::Terminal => "terminal",
             Style::Dock => "dock",
             Style::Tiling => "tiling",
@@ -51,7 +53,107 @@ impl Style {
     }
     /// Dark text on a light background.
     pub fn light(self) -> bool {
-        matches!(self, Style::Road | Style::Win98)
+        matches!(self, Style::Light | Style::Road | Style::Win98)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColorMode {
+    Manual,
+    System,
+    Schedule,
+}
+
+impl ColorMode {
+    pub fn parse(s: &str) -> ColorMode {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system" => ColorMode::System,
+            "schedule" => ColorMode::Schedule,
+            _ => ColorMode::Manual,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            ColorMode::Manual => "manual",
+            ColorMode::System => "system",
+            ColorMode::Schedule => "schedule",
+        }
+    }
+}
+
+fn color_mode_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("color-mode.txt"))
+}
+
+static COLOR_MODE: AtomicU8 = AtomicU8::new(0);
+static COLOR_MODE_AT: AtomicU64 = AtomicU64::new(0);
+
+fn mode_code(m: ColorMode) -> u8 {
+    match m {
+        ColorMode::Manual => 0,
+        ColorMode::System => 1,
+        ColorMode::Schedule => 2,
+    }
+}
+
+pub fn color_mode() -> ColorMode {
+    if now_ms().saturating_sub(COLOR_MODE_AT.load(Relaxed)) > 1000 {
+        let m = color_mode_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(ColorMode::Manual, |s| ColorMode::parse(&s));
+        COLOR_MODE.store(mode_code(m), Relaxed);
+        COLOR_MODE_AT.store(now_ms(), Relaxed);
+    }
+    match COLOR_MODE.load(Relaxed) {
+        1 => ColorMode::System,
+        2 => ColorMode::Schedule,
+        _ => ColorMode::Manual,
+    }
+}
+
+pub fn set_color_mode(m: ColorMode) {
+    COLOR_MODE.store(mode_code(m), Relaxed);
+    COLOR_MODE_AT.store(now_ms(), Relaxed);
+    if let Some(f) = color_mode_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, m.name());
+    }
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+fn system_uses_light() -> bool {
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    crate::reg::get_dword(key, "SystemUsesLightTheme")
+        .or_else(|| crate::reg::get_dword(key, "AppsUseLightTheme"))
+        .is_some_and(|v| v != 0)
+}
+
+fn schedule_is_day(hour: u16) -> bool {
+    (6..18).contains(&hour)
+}
+
+fn auto_light(mode: ColorMode) -> bool {
+    match mode {
+        ColorMode::Manual => false,
+        ColorMode::System => system_uses_light(),
+        ColorMode::Schedule => {
+            let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+            unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
+            schedule_is_day(st.wHour)
+        }
+    }
+}
+
+fn resolve_style(base: Style, mode: ColorMode, light_now: bool) -> Style {
+    match mode {
+        ColorMode::Manual => base,
+        ColorMode::System | ColorMode::Schedule => {
+            if light_now && !base.light() {
+                Style::Light
+            } else if !light_now && base.light() {
+                Style::Normal
+            } else {
+                base
+            }
+        }
     }
 }
 
@@ -80,11 +182,20 @@ pub fn reload() {
 }
 
 /// The current style. The file is read again at most once a second, so a program that missed the broadcast still follows.
-pub fn style() -> Style {
+pub fn base_style() -> Style {
     if CUR.load(Relaxed) == u8::MAX || now_ms().saturating_sub(READ_AT.load(Relaxed)) > 1000 {
         reload();
     }
     ALL[CUR.load(Relaxed) as usize % ALL.len()]
+}
+
+pub fn style() -> Style {
+    let base = base_style();
+    let mode = color_mode();
+    if mode == ColorMode::Manual {
+        return base;
+    }
+    resolve_style(base, mode, auto_light(mode))
 }
 
 /// Switches this process, writes the choice and tells the other WinRust windows to repaint in it.
@@ -101,25 +212,60 @@ fn autohide_file() -> Option<PathBuf> {
     std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("autohide.txt"))
 }
 
-/// The bar hides when the pointer is away and comes back at the screen edge (off unless the file says 1). Re-read once a second.
-pub fn autohide() -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AutoHide {
+    Off,
+    Smart,
+    Always,
+}
+
+fn autohide_code(m: AutoHide) -> u8 {
+    match m {
+        AutoHide::Off => 0,
+        AutoHide::Always => 1,
+        AutoHide::Smart => 2,
+    }
+}
+
+pub fn autohide_mode() -> AutoHide {
     if now_ms().saturating_sub(HIDE_AT.load(Relaxed)) > 1000 {
-        HIDE.store(autohide_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == "1") as u8, Relaxed);
+        let code = autohide_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .map_or(0, |s| match s.trim() {
+                "1" => 1,
+                "2" => 2,
+                _ => 0,
+            });
+        HIDE.store(code, Relaxed);
         HIDE_AT.store(now_ms(), Relaxed);
     }
-    HIDE.load(Relaxed) == 1
+    match HIDE.load(Relaxed) {
+        1 => AutoHide::Always,
+        2 => AutoHide::Smart,
+        _ => AutoHide::Off,
+    }
+}
+
+pub fn set_autohide_mode(m: AutoHide) {
+    let code = autohide_code(m);
+    HIDE.store(code, Relaxed);
+    HIDE_AT.store(now_ms(), Relaxed);
+    if let Some(f) = autohide_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, code.to_string());
+    }
+}
+
+/// The bar hides when the pointer is away and comes back at the screen edge (off unless enabled). Re-read once a second.
+pub fn autohide() -> bool {
+    autohide_mode() != AutoHide::Off
 }
 
 static HIDE: AtomicU8 = AtomicU8::new(0);
 static HIDE_AT: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_autohide(on: bool) {
-    HIDE.store(on as u8, Relaxed);
-    HIDE_AT.store(now_ms(), Relaxed);
-    if let Some(f) = autohide_file() {
-        let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(f, if on { "1" } else { "0" });
-    }
+    set_autohide_mode(if on { AutoHide::Always } else { AutoHide::Off });
 }
 
 fn left_file() -> Option<PathBuf> {
@@ -271,9 +417,11 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 /// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
-pub const PALS: [Pal; 8] = [
+pub const PALS: [Pal; 9] = [
     // normal: graphite with the Apple system blue
     Pal { bg: rgb(22, 22, 24), line: rgb(46, 46, 50), hover: rgb(36, 36, 40), active: rgb(44, 44, 49), accent: rgb(10, 132, 255), text: rgb(245, 245, 247), dim: rgb(142, 142, 147) },
+    // light: clean cool light surface with Windows blue accent
+    Pal { bg: rgb(243, 244, 248), line: rgb(216, 220, 228), hover: rgb(230, 233, 240), active: rgb(220, 224, 234), accent: rgb(0, 103, 192), text: rgb(24, 26, 32), dim: rgb(104, 110, 124) },
     // terminal: green on black
     Pal { bg: rgb(8, 11, 9), line: rgb(30, 48, 35), hover: rgb(16, 28, 20), active: rgb(22, 38, 27), accent: rgb(74, 222, 128), text: rgb(204, 232, 212), dim: rgb(98, 132, 108) },
     // dock: midnight ink with indigo
@@ -478,6 +626,7 @@ pub fn reset_all() {
     set_align_left(false);
     set_start_left(false);
     set_alttab_per_monitor(false);
+    set_color_mode(ColorMode::Manual);
     Theme { name: String::new(), style: Style::Normal, colors: [u32::MAX; 7], opacity: 100 }.apply();
 }
 
@@ -659,6 +808,16 @@ mod tests {
         assert_eq!(valid_icon_size(100), Some(100));
         assert_eq!(valid_icon_size(55), None);
         assert_eq!(valid_icon_size(0), None);
+    }
+
+    #[test]
+    fn color_mode_resolves_light_and_dark() {
+        assert_eq!(resolve_style(Style::Normal, ColorMode::Manual, true), Style::Normal);
+        assert_eq!(resolve_style(Style::Normal, ColorMode::System, true), Style::Light);
+        assert_eq!(resolve_style(Style::Light, ColorMode::System, false), Style::Normal);
+        assert_eq!(resolve_style(Style::Ruby, ColorMode::Schedule, true), Style::Light);
+        assert!(schedule_is_day(6) && schedule_is_day(17));
+        assert!(!schedule_is_day(5) && !schedule_is_day(18));
     }
 }
 

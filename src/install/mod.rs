@@ -16,9 +16,9 @@ pub(crate) fn out(prog: &str, args: &[&str]) -> Result<String, String> {
     let owned: Vec<String> = if prog == "reg" { i18n::reg::user_args(args) } else { args.iter().map(|a| a.to_string()).collect() };
     let o = Command::new(prog).args(&owned).creation_flags(0x0800_0000).output().map_err(|e| format!("{prog}: {e}"))?;
     if o.status.success() {
-        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+        Ok(i18n::decode_ansi(&o.stdout))
     } else {
-        Err(format!("{prog} {}: {}{}", owned.join(" "), String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim()))
+        Err(format!("{prog} {}: {}{}", owned.join(" "), i18n::decode_ansi(&o.stdout).trim(), i18n::decode_ansi(&o.stderr).trim()))
     }
 }
 
@@ -66,6 +66,15 @@ pub(crate) fn put(src: &Path, dst: &Path) -> Result<(), String> {
         }
         thread::sleep(std::time::Duration::from_millis(200));
         r = fs::copy(src, dst).map(|_| ());
+    }
+    if matches!(&r, Err(e) if e.raw_os_error() == Some(32) || e.raw_os_error() == Some(5)) && dst.exists() {
+        // Windows allows renaming a running or AV-scanned executable even when overwriting in place is blocked.
+        let old = dst.with_extension("exe.old");
+        let _ = fs::remove_file(&old);
+        if fs::rename(dst, &old).is_ok() {
+            r = fs::copy(src, dst).map(|_| ());
+            let _ = fs::remove_file(&old);
+        }
     }
     r.map_err(|e| format!("{}: {e}", dst.display()))
 }

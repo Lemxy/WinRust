@@ -8,7 +8,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     Security::{AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES},
-    System::{Power::SetSuspendState, Threading::{GetCurrentProcess, OpenProcessToken}},
+    System::{Power::{IsPwrHibernateAllowed, SetSuspendState}, Threading::{GetCurrentProcess, OpenProcessToken}},
 };
 
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -44,9 +44,7 @@ impl Action {
     }
 }
 
-/// Sleep (S3 / modern standby), never hibernate. SetSuspendState needs the shutdown privilege switched on in our token.
-/// Not `rundll32 powrprof.dll,SetSuspendState`: rundll32 passes garbage arguments and the PC hibernates instead.
-pub fn sleep_now() {
+unsafe fn enable_shutdown_privilege() {
     unsafe {
         let mut tok = null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut tok) != 0 {
@@ -59,7 +57,31 @@ pub fn sleep_now() {
             }
             CloseHandle(tok);
         }
+    }
+}
+
+/// Sleep (S3 / modern standby), never hibernate. SetSuspendState needs the shutdown privilege switched on in our token.
+/// Not `rundll32 powrprof.dll,SetSuspendState`: rundll32 passes garbage arguments and the PC hibernates instead.
+pub fn sleep_now() {
+    unsafe {
+        enable_shutdown_privilege();
         SetSuspendState(false, false, false);
+    }
+}
+
+/// True when Windows reports hibernation is enabled and available (`powercfg /h on`).
+pub fn hibernate_allowed() -> bool {
+    unsafe { IsPwrHibernateAllowed() }
+}
+
+/// Hibernate (S4). Returns false if hibernation is disabled or `SetSuspendState` failed.
+pub fn hibernate_now() -> bool {
+    if !hibernate_allowed() {
+        return false;
+    }
+    unsafe {
+        enable_shutdown_privilege();
+        SetSuspendState(true, false, false)
     }
 }
 
