@@ -216,6 +216,11 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         let (op, page) = (wide("open"), wide("ms-settings:defaultapps"));
                         ShellExecuteW(null_mut(), op.as_ptr(), page.as_ptr(), null(), null(), SW_SHOWNORMAL);
                     }
+                    Cmd::Url(url) => {
+                        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+                        let (op, u) = (wide("open"), wide(&url));
+                        ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                    }
                     Cmd::EmptyBin => {
                         if ext::empty_bin(hwnd) {
                             say(t!("Корзина очищена", "Recycle Bin emptied", ja: "ごみ箱を空にしました", pt: "Lixeira esvaziada", zh: "回收站已清空", es: "Papelera de reciclaje vaciada", de: "Papierkorb geleert", fr: "Corbeille vidée", tr: "Geri Dönüşüm Kutusu boşaltıldı", tw: "資源回收筒已清空").into());

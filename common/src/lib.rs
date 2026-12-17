@@ -22,6 +22,7 @@ pub mod mem;
 pub mod mft;
 pub mod mods;
 pub mod place;
+pub mod portal;
 pub mod power;
 pub mod proc;
 pub mod reg;
