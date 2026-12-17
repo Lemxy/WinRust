@@ -1307,11 +1307,27 @@ mod desk {
     }
 
     /// Saved icon positions: name -> (x, y), from the top left of the primary monitor's icon area.
-    fn saved() -> HashMap<String, (i32, i32)> {
-        fs::read_to_string(pos_file()).unwrap_or_default().lines().filter_map(|l| {
+    fn parse_saved(text: &str) -> HashMap<String, (i32, i32)> {
+        text.lines().filter_map(|l| {
             let mut p = l.splitn(3, '\t');
             Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?, p.next()?.to_string()))
         }).map(|(x, y, n): (i32, i32, String)| (n, (x, y))).collect()
+    }
+
+    /// The positions file starts with the cell they were laid out in: `#cell<TAB>width<TAB>height` (the list's spacing).
+    /// Builds before it wrote none and read the line as no position (its first field is no number).
+    const CELL_LINE: &str = "#cell";
+    fn parse_cell(text: &str) -> Option<(i32, i32)> {
+        let mut p = text.lines().next()?.split('\t');
+        if p.next()? != CELL_LINE { return None; }
+        let (w, h) = (p.next()?.trim().parse().ok()?, p.next()?.trim().parse().ok()?);
+        (w > 0 && h > 0).then_some((w, h))
+    }
+
+    /// The list's cell (icon spacing).
+    fn spacing(list: HWND) -> (i32, i32) {
+        let s = put(list, LVM_GETITEMSPACING, 0, 0) as u32;
+        (((s & 0xFFFF) as i32).max(1), ((s >> 16) as i32).max(1))
     }
 
     fn names() -> Vec<String> { ST.with_borrow(|st| st.rows.iter().map(|r| r.name.clone()).collect()) }
@@ -1323,22 +1339,68 @@ mod desk {
         (-vx + desk_sides().0, -vy + desk_top())
     }
 
-    fn pos(list: HWND, i: usize) -> (i32, i32) {
-        let mut p = POINT { x: 0, y: 0 };
-        put(list, LVM_GETITEMPOSITION, i, &mut p as *mut _ as isize);
-        let o = origin();
-        (p.x - o.0, p.y - o.1)
+    /// The edge of the desktop's icons in pixels: the list's image list, else what apply_icon_size makes.
+    fn icon_px(list: HWND) -> i32 {
+        let il = put(list, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0);
+        let (mut w, mut h) = (0, 0);
+        if il != 0 && unsafe { ImageList_GetIconSize(il as _, &mut w, &mut h) } != 0 && w > 0 { return w; }
+        ui::sc(crate::desk_metrics::desktop_metrics(desktop_scale()).0).max(1)
     }
 
+    /// Where the list draws item `i`'s icon centre, measured from the item's position (LVM_GETITEMPOSITION). The large icon
+    /// view puts the icon in the middle of a box about as wide as the spacing, so the position is not the icon's corner;
+    /// measured rather than assumed, as the offset is the list's own business.
+    fn icon_centre(list: HWND, i: usize, px: i32) -> (i32, i32) {
+        let (mut p, mut o) = (POINT { x: 0, y: 0 }, POINT { x: 0, y: 0 });
+        let mut r = RECT { left: LVIR_ICON as i32, ..Default::default() };
+        if put(list, LVM_GETITEMPOSITION, i, &mut p as *mut _ as isize) == 0 || put(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize) == 0 || r.right <= r.left {
+            return (px / 2, px / 2);
+        }
+        put(list, LVM_GETORIGIN, 0, &mut o as *mut _ as isize);
+        // the item rectangle is in client coordinates, the position in view coordinates (view = client + origin)
+        ((r.left + r.right) / 2 + o.x - p.x, (r.top + r.bottom) / 2 + o.y - p.y)
+    }
+
+    /// From a cell's top left corner to the list position of the item shown in it, given where the list draws an icon's
+    /// centre from the item's position: the icon centred across the cell, its top `pad_top` below the cell's top, where the
+    /// drawn tile (desk_alpha) starts. Saved positions stay cell corners.
+    pub(crate) fn cell_to_item(cell_w: i32, px: i32, pad_top: i32, centre: (i32, i32)) -> (i32, i32) {
+        (cell_w / 2 - centre.0, pad_top + px / 2 - centre.1)
+    }
+
+    /// The offset from item `i`'s cell corner to its list position (cell_to_item with the list's own spacing and icons).
+    fn item_shift(list: HWND, i: usize) -> (i32, i32) {
+        let s = put(list, LVM_GETITEMSPACING, 0, 0) as u32;
+        let px = icon_px(list);
+        cell_to_item(((s & 0xFFFF) as i32).max(1), px, desk_alpha::tile_pad_top(), icon_centre(list, i, px))
+    }
+
+    /// The top left corner of item `i`'s cell in list (view) coordinates.
+    pub fn item_cell(list: HWND, i: usize) -> (i32, i32) {
+        let mut p = POINT { x: 0, y: 0 };
+        put(list, LVM_GETITEMPOSITION, i, &mut p as *mut _ as isize);
+        let d = item_shift(list, i);
+        (p.x - d.0, p.y - d.1)
+    }
+
+    /// Item `i`'s cell corner from origin() (what the positions file keeps).
+    fn pos(list: HWND, i: usize) -> (i32, i32) {
+        let (c, o) = (item_cell(list, i), origin());
+        (c.0 - o.0, c.1 - o.1)
+    }
+
+    /// Shows item `i` in the cell whose corner is (x, y) from origin().
     fn set_pos(list: HWND, i: usize, (x, y): (i32, i32)) {
-        let o = origin();
-        let p = POINT { x: x + o.0, y: y + o.1 };
+        let (o, d) = (origin(), item_shift(list, i));
+        let p = POINT { x: x + o.0 + d.0, y: y + o.1 + d.1 };
         put(list, LVM_SETITEMPOSITION32, i, &p as *const _ as isize);
     }
 
     /// Writes every icon's position (after a move or a fresh layout).
     pub fn save(list: HWND) {
-        let lines: String = names().iter().enumerate().map(|(i, n)| { let (x, y) = pos(list, i); format!("{x}\t{y}\t{n}\n") }).collect();
+        let (cw, ch) = spacing(list);
+        let lines: String = std::iter::once(format!("{CELL_LINE}\t{cw}\t{ch}\n"))
+            .chain(names().iter().enumerate().map(|(i, n)| { let (x, y) = pos(list, i); format!("{x}\t{y}\t{n}\n") })).collect();
         let f = pos_file();
         let _ = fs::create_dir_all(f.parent().unwrap_or(&f));
         let _ = fs::write(f, lines);
@@ -1355,13 +1417,15 @@ mod desk {
         RECT { left: r.left - vx, top: r.top - vy, right: r.right - vx, bottom: r.bottom - vy }
     }
 
-    /// The icon grid: cell size, and the cells that lie wholly on a monitor, in the order new icons take them.
-    struct Grid { cx: i32, cy: i32, cells: Vec<(i32, i32)> }
+    /// The icon grid of each monitor: its cell size (the list's spacing times the monitor's scale over the window's, so icons
+    /// keep the size of everything else on that monitor) and its cells that lie wholly on it. A cell is its top left corner
+    /// (from origin()); the primary monitor's come first, in the order new icons take them.
+    struct Grid { areas: Vec<(i32, i32, i32, i32, i32, i32)>, cells: Vec<(i32, i32)> }
 
     impl Grid {
-        fn of(list: HWND) -> Grid {
-            let s = put(list, LVM_GETITEMSPACING, 0, 0) as u32;
-            let (cx, cy) = (((s & 0xFFFF) as i32).max(1), ((s >> 16) as i32).max(1));
+        fn of(list: HWND) -> Grid { Grid::of_cell(list, spacing(list)) }
+        /// The grid the monitors would have with cells of `(cx, cy)` on the window's own monitor.
+        fn of_cell(list: HWND, (cx, cy): (i32, i32)) -> Grid {
             let (vx, vy, ..) = virt();
             let o = origin();
             let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
@@ -1372,29 +1436,62 @@ mod desk {
                 let w = work_area(*m, (vx, vy));
                 (w.left - o.0, w.top - o.1, w.right - o.0, w.bottom - o.1)
             }));
-            Grid::new(cx, cy, &areas)
+            let sized: Vec<_> = areas.iter().map(|&(l, t, r, b)| {
+                let f = unsafe { desk_alpha::monitor_factor(list, (l + r) / 2 + o.0, (t + b) / 2 + o.1) };
+                let s = |v: i32| if (f - 1.0).abs() < 0.01 { v } else { ((v as f32 * f).round() as i32).max(1) };
+                (l, t, r, b, s(cx), s(cy))
+            }).collect();
+            Grid::new(&sized)
         }
-        /// `areas`: (left, top, right, bottom), the primary one first.
-        fn new(cx: i32, cy: i32, areas: &[(i32, i32, i32, i32)]) -> Grid {
+        /// `areas`: (left, top, right, bottom, cell width, cell height), the primary one first. The primary's cells sit on
+        /// multiples of its cell size from origin(), the others' start at their own corner.
+        fn new(areas: &[(i32, i32, i32, i32, i32, i32)]) -> Grid {
             let mut cells = vec![];
-            for &(l, t, r, b) in areas {
-                for c in (l + cx - 1).div_euclid(cx)..r.div_euclid(cx) {
-                    cells.extend(((t + cy - 1).div_euclid(cy)..b.div_euclid(cy)).map(|row| (c, row)));
+            for (k, &a) in areas.iter().enumerate() {
+                let (_, _, r, b, cx, cy) = a;
+                let (x0, y0) = Grid::start(k, a);
+                let mut x = x0;
+                while x + cx <= r {
+                    let mut y = y0;
+                    while y + cy <= b { cells.push((x, y)); y += cy; }
+                    x += cx;
                 }
             }
-            Grid { cx, cy, cells }
+            Grid { areas: areas.to_vec(), cells }
         }
-        fn nearest(&self, (x, y): (i32, i32)) -> (i32, i32) { ((x + self.cx / 2).div_euclid(self.cx), (y + self.cy / 2).div_euclid(self.cy)) }
+        /// The first cell of area `k`.
+        fn start(k: usize, (l, t, _, _, cx, cy): (i32, i32, i32, i32, i32, i32)) -> (i32, i32) {
+            if k == 0 { ((l + cx - 1).div_euclid(cx) * cx, (t + cy - 1).div_euclid(cy) * cy) } else { (l, t) }
+        }
+        /// The cell in `to` (the same monitors with another cell size) in the column and row `p` has here: a new spacing
+        /// or desktop size keeps the arrangement. Snapping each icon to the nearest pixel instead left holes and pushed
+        /// icons out of their columns. Off every monitor: unchanged. None when that monitor has no such column or row in
+        /// `to` (bigger icons, fewer cells): the icon then takes a free cell and the saved layout stays for going back,
+        /// rather than the column landing on the next monitor's cells.
+        fn remap(&self, to: &Grid, (x, y): (i32, i32)) -> Option<(i32, i32)> {
+            let Some(k) = self.areas.iter().position(|a| x >= a.0 && x < a.2 && y >= a.1 && y < a.3) else { return Some((x, y)) };
+            let (Some(&a), Some(&b)) = (self.areas.get(k), to.areas.get(k)) else { return Some((x, y)) };
+            let ((ax, ay), (bx, by)) = (Grid::start(k, a), Grid::start(k, b));
+            let index = |v: i32, from: i32, size: i32| ((v - from) as f32 / size as f32).round() as i32;
+            let (nx, ny) = (bx + index(x, ax, a.4) * b.4, by + index(y, ay, a.5) * b.5);
+            // a whole cell on that monitor, as Grid::new lays them out
+            (nx >= b.0 && ny >= b.1 && nx + b.4 <= b.2 && ny + b.5 <= b.3).then_some((nx, ny))
+        }
         /// Nearest cell to a position; None if it is on no monitor (one was unplugged or got smaller).
-        fn cell(&self, p: (i32, i32)) -> Option<(i32, i32)> {
-            Some(self.nearest(p)).filter(|c| self.cells.contains(c))
+        fn cell(&self, (x, y): (i32, i32)) -> Option<(i32, i32)> {
+            self.cells.iter().copied().filter(|&(cx, cy)| {
+                // within half a cell of that cell's corner, measured with its own monitor's cell size
+                self.areas.iter().find(|a| cx >= a.0 && cx < a.2 && cy >= a.1 && cy < a.3).is_some_and(|a| (x - cx).abs() * 2 <= a.4 && (y - cy).abs() * 2 <= a.5)
+            }).min_by_key(|&(cx, cy)| (x - cx).pow(2) + (y - cy).pow(2))
         }
-        fn at(&self, (c, r): (i32, i32)) -> (i32, i32) { (c * self.cx, r * self.cy) }
+        fn at(&self, c: (i32, i32)) -> (i32, i32) { c }
+        /// A wish for free(): the position itself (free() picks the nearest free cell to it).
+        fn nearest(&self, p: (i32, i32)) -> (i32, i32) { p }
         /// Free cell nearest to `want`; with no wish the first free one going down the columns, like Windows.
         fn free(&self, taken: &HashSet<(i32, i32)>, want: Option<(i32, i32)>) -> (i32, i32) {
             let mut all = self.cells.iter().copied().filter(|c| !taken.contains(c));
             match want {
-                Some((wc, wr)) => all.min_by_key(|&(c, r)| (c - wc).pow(2) + (r - wr).pow(2)),
+                Some((wx, wy)) => all.min_by_key(|&(x, y)| (x - wx).pow(2) + (y - wy).pow(2)),
                 None => all.next(),
             }
             .unwrap_or((0, 0))
@@ -1415,28 +1512,111 @@ mod desk {
         unsafe { desk_alpha::request_render(list) };
     }
 
+    /// The saved positions, the cell they were laid out in, and that cell's grid when it is not the list's (for remap).
+    fn saved_layout(list: HWND, g: &Grid) -> (HashMap<String, (i32, i32)>, (i32, i32), Option<Grid>) {
+        let text = fs::read_to_string(pos_file()).unwrap_or_default();
+        let old = parse_saved(&text);
+        // laid out in another cell (spacing, desktop size, DPI; no cell line: the one older builds used)
+        let was = parse_cell(&text).unwrap_or_else(|| older_cell(&old, g.areas[0], legacy_desktop_cell()));
+        let from = (was != spacing(list)).then(|| Grid::of_cell(list, was));
+        (old, was, from)
+    }
+
     pub fn relayout(list: HWND) {
         let names = names();
         // not filled yet: saving now would wipe the saved positions
         if names.is_empty() || put(list, LVM_GETITEMCOUNT, 0, 0) as usize != names.len() { return; }
-        let (g, old) = (Grid::of(list), saved());
+        let g = Grid::of(list);
+        let (old, _, from) = saved_layout(list, &g);
+        let (cells, keep) = arrange(&g, from.as_ref(), &names, &old);
+        for (i, c) in cells.into_iter().enumerate() { set_pos(list, i, g.at(c)); }
+        if keep { save(list); }
+        unsafe { desk_alpha::request_render(list) };
+    }
+
+    /// `text`, a positions file, with the cell line older builds did not write: the cell relayout would work out for it at
+    /// the current desktop size (`area`: the primary monitor's, `guess`: the cell older builds use at this size). None
+    /// when it names its cell already or holds no icons.
+    fn with_cell_line(text: &str, area: (i32, i32, i32, i32, i32, i32), guess: (i32, i32)) -> Option<String> {
+        let old = parse_saved(text);
+        if parse_cell(text).is_some() || old.is_empty() { return None; }
+        let (w, h) = older_cell(&old, area, guess);
+        Some(format!("{CELL_LINE}\t{w}\t{h}\n{text}"))
+    }
+
+    /// Called before the desktop size changes. relayout works out the cell of a file without a cell line from the size it
+    /// finds, so such a file gets its cell line now, at its own size: worked out after the change, the new size's cell
+    /// passes for it when every icon of the primary monitor is in the first column (0 fits any width), and the other
+    /// monitors' icons are then moved by the wrong column width.
+    pub fn note_cell(list: HWND) {
+        let f = pos_file();
+        let Ok(text) = fs::read_to_string(&f) else { return };
+        if let Some(t) = with_cell_line(&text, Grid::of(list).areas[0], legacy_desktop_cell()) { let _ = fs::write(&f, t); }
+    }
+
+    /// The cell a positions file of an older build was laid out in. `guess` is the cell those builds used now, but the bar's
+    /// height takes part in it and may not be what it was then (or not up yet at sign-in), so per direction: the guess if
+    /// the icons on the primary monitor (`area`) sit on its multiples, else the largest step they all share.
+    fn older_cell(old: &HashMap<String, (i32, i32)>, area: (i32, i32, i32, i32, i32, i32), guess: (i32, i32)) -> (i32, i32) {
+        fn gcd(a: i32, b: i32) -> i32 { if b == 0 { a.abs() } else { gcd(b, a % b) } }
+        let on: Vec<(i32, i32)> = old.values().copied().filter(|&(x, y)| x >= area.0 && x < area.2 && y >= area.1 && y < area.3).collect();
+        let pick = |v: &dyn Fn(&(i32, i32)) -> i32, g: i32| {
+            if on.iter().all(|p| v(p) % g == 0) { return g; }
+            let step = on.iter().map(v).fold(0, gcd);
+            if step > 0 { step } else { g }
+        };
+        (pick(&|p| p.0, guess.0.max(1)), pick(&|p| p.1, guess.1.max(1)))
+    }
+
+    /// The cell of each icon: its saved one (in the column and row it had in grid `from` when the file was laid out in
+    /// another cell), new icons and icons with no cell left on free cells. true = worth saving: icons were added or
+    /// remapped and none of the saved ones lost its place. A screen not settled yet (boot) must not overwrite the saved
+    /// layout (#288).
+    fn arrange(g: &Grid, from: Option<&Grid>, names: &[String], old: &HashMap<String, (i32, i32)>) -> (Vec<(i32, i32)>, bool) {
+        let (cells, keep, _) = arrange_fit(g, from, names, old);
+        (cells, keep)
+    }
+
+    /// arrange, and whether the saved layout fits `g`: every saved icon has its cell. When it does not, the layout shown is
+    /// a temporary fit (a bigger size, a monitor unplugged) and the saved one stays for going back.
+    fn arrange_fit(g: &Grid, from: Option<&Grid>, names: &[String], old: &HashMap<String, (i32, i32)>) -> (Vec<(i32, i32)>, bool, bool) {
         let mut taken = HashSet::new();
+        let mut cells = vec![(0, 0); names.len()];
         let mut later = vec![];
         for (i, name) in names.iter().enumerate() {
-            match old.get(name).and_then(|&p| g.cell(p)).filter(|c| !taken.contains(c)) {
-                Some(c) => { taken.insert(c); set_pos(list, i, g.at(c)); }
+            let p = old.get(name).and_then(|&p| from.map_or(Some(p), |f| f.remap(g, p)));
+            match p.and_then(|p| g.cell(p)).filter(|c| !taken.contains(c)) {
+                Some(c) => { taken.insert(c); cells[i] = c; }
                 None => later.push(i),
             }
         }
-        // a screen not settled yet (boot) must not overwrite the saved layout (#288)
-        let only_new = !later.is_empty() && later.iter().all(|&i| !old.contains_key(&names[i]));
+        let fresh = later.iter().all(|&i| !old.contains_key(&names[i]));
+        let keep = fresh && (!later.is_empty() || (from.is_some() && !old.is_empty()));
         for i in later {
             let c = g.free(&taken, None);
             taken.insert(c);
-            set_pos(list, i, g.at(c));
+            cells[i] = c;
         }
-        if only_new { save(list); }
-        unsafe { desk_alpha::request_render(list) };
+        (cells, keep, fresh)
+    }
+
+    /// The positions file after icons were moved while the layout is a temporary fit (arrange_fit: the saved layout does
+    /// not fit `g`): only the moved icons change. `now` holds every icon's cell in `g` after the move, `moved` the moved
+    /// icons and whether each got a free cell of its own. A moved icon is saved in the column and row its new cell has, in
+    /// the grid of the saved layout's cell `was` (`from`; None = `g` itself); every other icon keeps its saved entry, so
+    /// going back to the size it fits restores it; icons with no saved entry (placed on a free cell for now) stay unsaved.
+    fn saved_after_move(names: &[String], now: &[(i32, i32)], moved: &[(usize, bool)], old: &HashMap<String, (i32, i32)>,
+        was: (i32, i32), g: &Grid, from: Option<&Grid>) -> String {
+        let mut cells = old.clone();
+        for &(i, own) in moved {
+            let (Some(n), Some(&c)) = (names.get(i), now.get(i)) else { continue };
+            // no cell of its own (no free one was left), or no such column and row in the saved layout's cells: it keeps its
+            // saved entry, nothing on top of another icon is written
+            if let Some(c) = from.map_or(Some(c), |f| g.remap(f, c)).filter(|_| own) { cells.insert(n.clone(), c); }
+        }
+        let (w, h) = was;
+        std::iter::once(format!("{CELL_LINE}\t{w}\t{h}\n"))
+            .chain(names.iter().filter_map(|n| cells.get(n).map(|(x, y)| format!("{x}\t{y}\t{n}\n")))).collect()
     }
 
     // ---------- moving icons ----------
@@ -1508,14 +1688,26 @@ mod desk {
         let n = put(list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
         let mut taken: HashSet<(i32, i32)> = (0..n).filter(|i| !sel.contains(i)).filter_map(|i| g.cell(pos(list, i))).collect();
         let (dx, dy) = (pt.x - from.0, pt.y - from.1);
+        let mut moved = vec![];
         for &i in &sel {
             let (x, y) = pos(list, i);
             // taken, or off every monitor: the nearest free cell
             let c = g.cell((x + dx, y + dy)).filter(|c| !taken.contains(c)).unwrap_or_else(|| g.free(&taken, Some(g.nearest((x + dx, y + dy)))));
+            moved.push((i, c, !taken.contains(&c) && g.cells.contains(&c))); // false: no free cell was left (free()'s fallback)
             taken.insert(c);
             set_pos(list, i, g.at(c));
         }
-        save(list);
+        // a layout that is a temporary fit (some saved icon has no cell in it) is not saved: only the moved icons are,
+        // mapped back to the saved layout's grid, so the other icons get their saved places back when they fit again
+        let names = names();
+        let (old, was, saved_from) = saved_layout(list, &g);
+        let (_, _, fits) = arrange_fit(&g, saved_from.as_ref(), &names, &old);
+        if fits { save(list); } else {
+            let mut now = vec![(0, 0); names.len()]; // only the moved icons' cells are read
+            for &(i, c, _) in &moved { if let Some(n) = now.get_mut(i) { *n = c; } }
+            let moved: Vec<(usize, bool)> = moved.iter().map(|&(i, _, own)| (i, own)).collect();
+            let _ = fs::write(pos_file(), saved_after_move(&names, &now, &moved, &old, was, &g, saved_from.as_ref()));
+        }
         unsafe { desk_alpha::request_render(list) };
         true
     }
@@ -1641,33 +1833,298 @@ mod desk {
 
     #[cfg(test)]
     mod tests {
-        use super::Grid;
-        use std::collections::HashSet;
+        use super::{Grid, arrange, arrange_fit, parse_cell, parse_saved};
+        use std::collections::{HashMap, HashSet};
+
+        /// Two monitors as the desktop list sees them: a 3840 x 2160 primary at 150 % between a 12 px top margin and the
+        /// bar, and a portrait monitor at 125 % (5/6 of the window's DPI) to its right. Cells of `cell` on the primary,
+        /// scaled on the other, as Grid::of makes them.
+        fn two_monitors((cx, cy): (i32, i32)) -> Grid {
+            let f = |v: i32| ((v as f32 * (120.0 / 144.0)).round() as i32).max(1);
+            Grid::new(&[(0, 0, 3840, 2055, cx, cy), (3840, -208, 5280, 2352, f(cx), f(cy))])
+        }
+
+        /// The cells of a 150 % display at the default desktop size after the fit to the screen: Normal (the Windows 11
+        /// cell, what older builds used), Wide and Compact.
+        const NORMAL: (i32, i32) = (117, 146);
+        const WIDE: (i32, i32) = (169, 171);
+        const COMPACT: (i32, i32) = (114, 120);
+
+        /// A made-up desktop saved by an older build (no cell line) in NORMAL cells: the first column full, gaps in the
+        /// next ones, an icon far right and one on the second monitor, and the Recycle Bin.
+        fn fixture() -> (Vec<String>, HashMap<String, (i32, i32)>) {
+            let text = include_str!("desk_icons_fixture.txt");
+            let old = parse_saved(text);
+            let names: Vec<String> = text.lines().filter_map(|l| l.splitn(3, '\t').nth(2)).map(str::to_string).collect();
+            assert_eq!((names.len(), old.len()), (26, 26));
+            (names, old)
+        }
+
+        /// Where an icon of the fixture belongs in a grid of `cell`: the same column and row on its monitor.
+        fn same_place(g: &Grid, (x, y): (i32, i32)) -> (i32, i32) {
+            if x < 3840 { return (x / NORMAL.0 * g.areas[0].4, y / NORMAL.1 * g.areas[0].5); }
+            let from = two_monitors(NORMAL);
+            let (col, row) = ((x - 3840) / from.areas[1].4, (y + 208) / from.areas[1].5);
+            (3840 + col * g.areas[1].4, -208 + row * g.areas[1].5)
+        }
+
+        #[test]
+        fn a_new_spacing_keeps_every_icon_in_its_column_and_row() {
+            let (names, old) = fixture();
+            let normal = two_monitors(NORMAL);
+            for cell in [WIDE, COMPACT, NORMAL] {
+                let g = two_monitors(cell);
+                let (cells, keep) = arrange(&g, (cell != NORMAL).then_some(&normal), &names, &old);
+                for (i, n) in names.iter().enumerate() {
+                    assert_eq!(cells[i], same_place(&g, old[n]), "{n} keeps its column and row in {cell:?}");
+                }
+                // the first column, rows 0 to 11, stays rows 0 to 11 (nearest-pixel snapping left holes there)
+                let mut col0: Vec<i32> = cells.iter().filter(|c| c.0 == 0).map(|c| c.1 / cell.1).collect();
+                col0.sort();
+                assert_eq!(col0, (0..12).collect::<Vec<_>>(), "{cell:?}");
+                assert_eq!(cells.iter().collect::<HashSet<_>>().len(), cells.len());
+                assert_eq!(keep, cell != NORMAL, "a remapped layout is saved, an unchanged one is not");
+            }
+        }
+
+        #[test]
+        fn an_older_file_tells_its_cell_by_its_positions() {
+            let (_, old) = fixture();
+            let area = (0, 0, 3840, 2055, 117, 146);
+            assert_eq!(super::older_cell(&old, area, NORMAL), NORMAL); // the cell older builds use now: the guess holds
+            // signing in before the bar is up: the fit to the screen comes out at 143 px, the positions still say 146
+            assert_eq!(super::older_cell(&old, area, (117, 143)), NORMAL);
+            assert_eq!(super::older_cell(&HashMap::new(), area, (117, 143)), (117, 143)); // nothing to go by
+        }
+
+        #[test]
+        fn going_back_to_the_older_cells_restores_the_layout() {
+            let (names, old) = fixture();
+            for cell in [WIDE, COMPACT] {
+                let (normal, other) = (two_monitors(NORMAL), two_monitors(cell));
+                let (cells, _) = arrange(&other, Some(&normal), &names, &old);
+                let moved: HashMap<String, (i32, i32)> = names.iter().cloned().zip(cells).collect();
+                let (back, keep) = arrange(&normal, Some(&other), &names, &moved);
+                for (i, n) in names.iter().enumerate() { assert_eq!(back[i], old[n], "{n} from {cell:?}"); }
+                assert!(keep);
+            }
+        }
+
+        #[test]
+        fn icons_beyond_the_screen_after_a_wider_cell_take_free_cells_and_nothing_is_saved() {
+            // three rows of icons in short cells; cells twice as tall hold two rows on a monitor this high
+            let small = Grid::new(&[(0, 0, 400, 400, 100, 100)]);
+            let tall = Grid::new(&[(0, 0, 400, 400, 100, 200)]);
+            let names: Vec<String> = (0..3).map(|k| format!("i{k}")).collect();
+            let old: HashMap<String, (i32, i32)> = names.iter().cloned().zip([(0, 0), (0, 100), (0, 200)]).collect();
+            let (cells, keep) = arrange(&tall, Some(&small), &names, &old);
+            assert_eq!(cells, vec![(0, 0), (0, 200), (100, 0)]); // the third row is gone: the first free cell
+            assert!(!keep, "an icon lost its place: the saved layout stays for when it fits again");
+        }
+
+        /// The Normal cell of desktop size `scale` on two_monitors' primary (150 %, 16.2 px labels, 2055 px free), fitted
+        /// to the screen as desktop_cell does it.
+        fn normal_at(scale: u32) -> (i32, i32) {
+            use crate::desk_alpha::{Spacing, least_cell_height, spacing_cell};
+            let sc = |v: i32| (v as f32 * 1.5).round() as i32;
+            let (icon, cx, cy) = crate::desk_metrics::desktop_metrics(scale);
+            let (px, fpx) = (sc(icon), 16.2);
+            let (w, h) = spacing_cell(Spacing::Normal, (sc(cx), sc(cy)), px, fpx, sc);
+            (w, crate::desktop_row_spacing(2055, h, least_cell_height(h, px, fpx, sc)))
+        }
+
+        #[test]
+        fn bigger_desktop_sizes_keep_what_fits_and_lose_no_icon() {
+            let (names, old) = fixture();
+            assert_eq!(normal_at(100), NORMAL);
+            let from = two_monitors(NORMAL);
+            for scale in [150, 200, 300, 400, 500] {
+                let cell = normal_at(scale);
+                let g = two_monitors(cell);
+                let (cells, keep) = arrange(&g, Some(&from), &names, &old);
+                let mut kept = 0;
+                for (i, n) in names.iter().enumerate() {
+                    assert!(g.cells.contains(&cells[i]), "{n} is on a real cell at {scale}");
+                    let want = same_place(&g, old[n]);
+                    match from.remap(&g, old[n]) {
+                        Some(p) => {
+                            assert_eq!((p, cells[i]), (want, want), "{n} keeps its column and row at {scale}");
+                            kept += 1;
+                        }
+                        None => assert!(!g.cells.contains(&want), "{n}: its column and row exist on its monitor at {scale}"),
+                    }
+                }
+                assert_eq!(cells.iter().collect::<HashSet<_>>().len(), names.len(), "no two icons share a cell at {scale}");
+                println!("{scale}%: cell {cell:?}, {kept} of {} keep their column and row", names.len());
+                // an icon lost its place: nothing is saved, so going back to the old size finds the old file
+                assert_eq!(keep, kept == names.len(), "{scale}");
+            }
+            assert!(normal_at(500).0 > 400 && normal_at(500).1 > 400);
+        }
+
+        #[test]
+        fn a_column_beyond_the_monitor_is_not_moved_onto_the_next_one() {
+            // two monitors side by side, 4 columns of 100 px each, or 2 of 200
+            let small = Grid::new(&[(0, 0, 400, 400, 100, 100), (400, 0, 800, 400, 100, 100)]);
+            let big = Grid::new(&[(0, 0, 400, 400, 200, 200), (400, 0, 800, 400, 200, 200)]);
+            assert_eq!(small.remap(&big, (100, 100)), Some((200, 200)));
+            assert_eq!(small.remap(&big, (200, 0)), None, "column 2 does not exist on the left monitor any more");
+            assert_eq!(small.remap(&big, (500, 100)), Some((600, 200))); // the right monitor counts from its own corner
+            assert_eq!(small.remap(&big, (-50, 0)), Some((-50, 0))); // off every monitor: unchanged
+            let names: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+            let old: HashMap<String, (i32, i32)> = names.iter().cloned().zip([(0, 0), (200, 0), (300, 300)]).collect();
+            let (cells, keep) = arrange(&big, Some(&small), &names, &old);
+            assert_eq!(cells, vec![(0, 0), (0, 200), (200, 0)]); // b and c: free cells, the left monitor's first
+            assert!(!keep);
+            // the old file stays; at the old size it is laid out as it was
+            let (back, _) = arrange(&small, None, &names, &old);
+            assert_eq!(back, vec![(0, 0), (200, 0), (300, 300)]);
+        }
+
+        #[test]
+        fn a_move_in_a_temporary_fit_saves_only_the_moved_icons() {
+            // three rows of icons saved in short cells; in cells twice as tall the third row is gone (a temporary fit)
+            let small = Grid::new(&[(0, 0, 400, 400, 100, 100)]);
+            let tall = Grid::new(&[(0, 0, 400, 400, 100, 200)]);
+            let names: Vec<String> = ["i0", "i1", "i2", "new"].map(String::from).to_vec();
+            let old: HashMap<String, (i32, i32)> = names[..3].iter().cloned().zip([(0, 0), (0, 100), (0, 200)]).collect();
+            let (mut now, _, fits) = arrange_fit(&tall, Some(&small), &names, &old);
+            assert!(!fits);
+            assert_eq!(now, vec![(0, 0), (0, 200), (100, 0), (100, 200)]); // i2 and the new icon on free cells, for now
+            // i0 dragged to the fourth column, second row; i1 dragged with no free cell left (it stays where it is)
+            now[0] = (300, 200);
+            let text = super::saved_after_move(&names, &now, &[(0, true), (1, false)], &old, (100, 100), &tall, Some(&small));
+            let saved = parse_saved(&text);
+            assert_eq!(parse_cell(&text), Some((100, 100)), "the saved layout's cell stays");
+            assert_eq!(saved["i0"], (300, 100), "the moved icon: the same column and row in the saved layout's cells");
+            assert_eq!(saved["i1"], (0, 100), "no cell of its own: its saved place stays");
+            assert_eq!(saved["i2"], (0, 200), "not moved: its saved place stays (not the free cell it has for now)");
+            assert!(!saved.contains_key("new"), "an icon with no saved place is not saved where it sits for now");
+            // going back to the short cells: every icon in its saved place, the moved one where it was dropped
+            let (back, _, fits) = arrange_fit(&small, None, &names[..3], &saved);
+            assert_eq!(back, vec![(300, 100), (0, 100), (0, 200)]);
+            assert!(fits);
+            // the fixture at a new spacing fits: a move there saves the whole layout, as before
+            let (fx, fold) = fixture();
+            assert!(arrange_fit(&two_monitors(WIDE), Some(&two_monitors(NORMAL)), &fx, &fold).2);
+        }
+
+        #[test]
+        fn a_size_change_gives_an_older_file_its_cell_line_first() {
+            // an older file (no cell line) in NORMAL cells: the primary monitor's icons all in its first column, one icon in
+            // the fifth column of the second monitor
+            let second = two_monitors(NORMAL).areas[1].4;
+            let text = format!("0\t0\tA\r\n0\t146\tB\r\n0\t292\tC\r\n{}\t-208\tD\r\n", 3840 + 4 * second);
+            let area = two_monitors(NORMAL).areas[0];
+            // set_desktop_scale: the cell line is written while the old size is current (older builds' cell there: NORMAL)
+            let text = super::with_cell_line(&text, area, NORMAL).unwrap_or(text);
+            // relayout after the change to 125 %, where older builds' cell would be `big`
+            let sc = |v: i32| (v as f32 * 1.5).round() as i32;
+            let (icon, cx, cy) = crate::desk_metrics::desktop_metrics(125);
+            let big = crate::desk_alpha::spacing_cell(crate::desk_alpha::Spacing::Normal, (sc(cx), sc(cy)), sc(icon), 16.2, sc);
+            let old = parse_saved(&text);
+            let was = parse_cell(&text).unwrap_or_else(|| super::older_cell(&old, area, big));
+            let g = two_monitors(big);
+            let names: Vec<String> = ["A", "B", "C", "D"].map(String::from).to_vec();
+            let (cells, _) = arrange(&g, Some(&two_monitors(was)), &names, &old);
+            assert_eq!(cells[3], same_place(&g, old["D"]), "D keeps its column and row on the second monitor");
+            assert_eq!(was, NORMAL, "the cell the file was laid out in");
+            // a file that names its cell, or holds no icons, is left as it is
+            assert_eq!(super::with_cell_line(&text, area, big), None);
+            assert_eq!(super::with_cell_line("", area, big), None);
+        }
+
+        #[test]
+        fn the_positions_file_names_its_cell() {
+            let text = "#cell\t117\t146\r\n0\t0\tA\r\n117\t146\tB c\r\n";
+            assert_eq!(parse_cell(text), Some((117, 146)));
+            assert_eq!(parse_saved(text), HashMap::from([("A".to_string(), (0, 0)), ("B c".to_string(), (117, 146))]));
+            assert_eq!(parse_cell(include_str!("desk_icons_fixture.txt")), None, "older builds wrote none");
+            assert_eq!(parse_cell("#cell\t0\t146\n"), None);
+        }
+
+        #[test]
+        fn a_cell_corner_becomes_the_position_that_centres_the_icon() {
+            // a 150 % display: 165 px cells, 60 px icons; the list draws the icon centre 30 px right of and below the position
+            assert_eq!(super::cell_to_item(165, 60, 9, (30, 30)), (52, 9));
+            // a list that measures its icon centre elsewhere still gets the icon into the middle of the cell
+            let d = super::cell_to_item(140, 48, 9, (-40, 26));
+            assert_eq!((d.0 + -40, d.1 + 26 - 24), (70, 9));
+        }
+
+        /// A real icon list that never scrolls, set up like the desktop's: the icon of the item put in a cell is drawn in the
+        /// middle of that cell, `tile_pad_top` below its top, and item_cell gives the cell back.
+        #[test]
+        fn the_list_draws_a_placed_icon_in_the_middle_of_its_cell() {
+            use super::super::*;
+            unsafe {
+                InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES });
+                let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_POPUP | LVS_ICON | LVS_NOSCROLL | LVS_EDITLABELS | LVS_SHAREIMAGELISTS, 0, 0, 3840, 2400, ptr::null_mut(), ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null());
+                assert!(!list.is_null());
+                let il = ImageList_Create(60, 60, ILC_COLOR32 | ILC_MASK, 4, 4);
+                put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, il as isize);
+                put(list, LVM_SETICONSPACING, 0, (171 << 16) | 165);
+                for k in 0..2 {
+                    let text = w(&format!("Item {k}"));
+                    let it = LVITEMW { mask: LVIF_TEXT, iItem: k, pszText: text.as_ptr() as *mut u16, ..std::mem::zeroed() };
+                    put(list, LVM_INSERTITEMW, 0, &it as *const _ as isize);
+                }
+                let pad = desk_alpha::tile_pad_top();
+                for (i, cell) in [(0usize, (0, 208)), (1, (165, 379))] {
+                    let d = super::item_shift(list, i);
+                    let p = POINT { x: cell.0 + d.0, y: cell.1 + d.1 };
+                    put(list, LVM_SETITEMPOSITION32, i, &p as *const _ as isize);
+                    let mut o = POINT { x: 7, y: 7 };
+                    put(list, LVM_GETORIGIN, 0, &mut o as *mut _ as isize);
+                    assert_eq!((o.x, o.y), (0, 0), "the list does not scroll");
+                    let mut r = RECT { left: LVIR_ICON as i32, ..Default::default() };
+                    put(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
+                    let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                    assert_eq!(cx, cell.0 + 165 / 2, "icon centred across the cell");
+                    assert_eq!(cy - 30, cell.1 + pad, "icon top just below the cell top");
+                    assert!(r.left >= cell.0 - 1, "the list's icon box does not start left of the cell");
+                    assert_eq!(super::item_cell(list, i), cell);
+                }
+                DestroyWindow(list);
+                ImageList_Destroy(il);
+            }
+        }
 
         #[test]
         fn grid_cells() {
-            let g = Grid::new(100, 90, &[(0, 0, 500, 360)]);
+            let g = Grid::new(&[(0, 0, 500, 360, 100, 90)]);
             assert_eq!(g.cell((0, 0)), Some((0, 0)));
-            assert_eq!(g.cell((149, 44)), Some((1, 0))); // rounds to the nearest cell
+            assert_eq!(g.cell((149, 44)), Some((100, 0))); // rounds to the nearest cell
             assert_eq!(g.cell((900, 0)), None); // off the grid
-            let mut taken: HashSet<_> = [(0, 0), (0, 1)].into();
-            assert_eq!(g.free(&taken, None), (0, 2)); // down the first column first
-            taken.insert((2, 2));
-            assert_eq!(g.free(&taken, Some((2, 2))), (1, 2)); // nearest free to the wish (ties: lowest)
+            let mut taken: HashSet<_> = [(0, 0), (0, 90)].into();
+            assert_eq!(g.free(&taken, None), (0, 180)); // down the first column first
+            taken.insert((200, 180));
+            assert_eq!(g.free(&taken, Some((200, 180))), (200, 90)); // nearest free to the wish, in pixels (a row is closer than a column)
         }
 
         #[test]
         fn grid_spans_monitors() {
             // primary 200x180, one monitor left of it that does not start on a cell edge
-            let g = Grid::new(100, 90, &[(0, 0, 200, 180), (-250, 0, -10, 90)]);
-            assert_eq!(g.cell((-200, 0)), Some((-2, 0)));
-            assert_eq!(g.cell((-300, 0)), None); // that cell would stick out of the left monitor
-            assert_eq!(g.cell((200, 0)), None); // right of the primary there is nothing
+            let g = Grid::new(&[(0, 0, 200, 180, 100, 90), (-250, 0, -10, 90, 100, 90)]);
+            assert_eq!(g.cell((-240, 0)), Some((-250, 0)));
+            assert_eq!(g.cell((-400, 0)), None); // off the left monitor
+            assert_eq!(g.cell((300, 0)), None); // right of the primary there is nothing
             let mut taken = HashSet::new();
-            for want in [(0, 0), (0, 1), (1, 0), (1, 1), (-2, 0)] {
+            for want in [(0, 0), (0, 90), (100, 0), (100, 90), (-250, 0)] {
                 assert_eq!(g.free(&taken, None), want); // the primary fills first
                 taken.insert(want);
             }
+        }
+
+        #[test]
+        fn grid_cells_follow_each_monitors_scale() {
+            // primary at the window's scale (cells 120x108); a monitor right of it at 125 % of a 150 % window: 100x90 cells
+            let g = Grid::new(&[(0, 0, 360, 216, 120, 108), (400, 0, 700, 270, 100, 90)]);
+            assert_eq!(g.cell((240, 108)), Some((240, 108)));
+            assert_eq!(g.cell((505, 95)), Some((500, 90))); // the small monitor's own lattice
+            assert_eq!(g.cell((560, 0)), Some((600, 0))); // past half of its 100 px cell: the next one
+            let cells_right = g.cells.iter().filter(|c| c.0 >= 400).count();
+            assert_eq!(cells_right, 3 * 3); // 300x270 holds 3 columns of 3
         }
     }
 }
@@ -2113,17 +2570,63 @@ mod tests {
 
     #[test]
     fn desktop_grid_reaches_the_bottom_row() {
-        let cy = super::desktop_row_spacing(1038, 82);
+        let cy = super::desktop_row_spacing(1038, 82, 0);
         assert_eq!(cy, 79);
         assert_eq!(1038 / cy, 13);
-        assert_eq!(super::desktop_row_spacing(120, 96), 96); // do not squeeze short views excessively
+        assert_eq!(super::desktop_row_spacing(120, 96, 0), 96); // do not squeeze short views excessively
+        assert_eq!(super::desktop_row_spacing(1038, 82, 80), 82); // nor below the height the label lines need
+    }
+
+    /// For tests that build desktop icons: GDI+ as the app has it (started once, in main there), and one such test at a time.
+    /// Run in parallel threads, one of two such tests got -1 from the shell's system image list (SHGetFileInfoW); the app
+    /// asks it from one thread.
+    fn icon_test() -> std::sync::MutexGuard<'static, ()> {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONCE.call_once(super::ui::gdiplus_start);
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn a_256_dip_desktop_icon_is_built_at_384_px() {
+        use windows_sys::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+        let _one = icon_test();
+        unsafe {
+            // a folder's icon (the system image list index of C:\Windows) at 500 % on a 150 % display, and on a 125 % one
+            let mut fi: super::SHFILEINFOW = std::mem::zeroed();
+            super::SHGetFileInfoW(super::w(r"C:\Windows").as_ptr(), 0, &mut fi, std::mem::size_of::<super::SHFILEINFOW>() as u32, super::SHGFI_SYSICONINDEX);
+            let idx = fi.iIcon;
+            assert!(idx >= 0);
+            let icon = super::desk_icons::build_hd_hicon(idx, 384);
+            assert!(!icon.is_null(), "GDI+ built the 384 px icon");
+            let mut ii: ICONINFO = std::mem::zeroed();
+            assert_ne!(GetIconInfo(icon, &mut ii), 0);
+            let mut bm: BITMAP = std::mem::zeroed();
+            GetObjectW(ii.hbmColor as _, std::mem::size_of::<BITMAP>() as i32, &mut bm as *mut _ as _);
+            assert_eq!((bm.bmWidth, bm.bmHeight.abs()), (384, 384));
+            DeleteObject(ii.hbmColor as _);
+            DeleteObject(ii.hbmMask as _);
+            // the desktop's image list at that size takes it
+            let list = super::ImageList_Create(384, 384, super::ILC_COLOR32 | super::ILC_MASK, 16, 16);
+            assert_ne!(list, 0);
+            assert!(super::ImageList_ReplaceIcon(list, -1, icon) >= 0);
+            super::ImageList_Destroy(list);
+            super::DestroyIcon(icon);
+            // one cache entry per size: the same icon on both monitors is not rebuilt on every paint
+            let (a, b) = (super::desk_icons::ensure_cached(idx, 384), super::desk_icons::ensure_cached(idx, 320));
+            assert!(!a.is_null() && !b.is_null() && a != b);
+            assert_eq!(super::desk_icons::ensure_cached(idx, 384), a);
+            super::desk_icons::clear_cache(384);
+        }
     }
 
     #[test]
     fn ctrl_wheel_steps_through_the_desktop_sizes() {
         use super::desktop_size_step as step;
         assert_eq!(step(100, true), 125);
-        assert_eq!(step(125, true), 125); // stays at the ends
+        assert_eq!(step(125, true), 150);
+        assert_eq!(step(500, true), 500); // stays at the ends
         assert_eq!(step(85, false), 75);
         assert_eq!(step(75, false), 75);
         assert_eq!(step(42, true), 125); // an unknown size counts as 100
@@ -2141,6 +2644,7 @@ mod tests {
 
     #[test]
     fn desktop_icons_render_in_a_custom_size_list() {
+        let _one = icon_test();
         unsafe {
             let _ = super::InitCommonControlsEx(&super::INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<super::INITCOMMONCONTROLSEX>() as u32,

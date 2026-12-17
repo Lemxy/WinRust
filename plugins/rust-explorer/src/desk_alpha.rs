@@ -51,8 +51,42 @@ struct LabelKey { text: String, max_w: i32, px10: i32, lines: u8 }
 struct CachedLabel { gp: *mut GpBitmap, w: i32, h: i32, text_h: i32, pad: i32, _buf: Box<[u32]> }
 impl Drop for CachedLabel { fn drop(&mut self) { if !self.gp.is_null() { unsafe { GdipDisposeImage(self.gp as *mut GpImage); } } } }
 
+/// An icon's sizes on its own monitor: the window draws at its own DPI, so a monitor with a lower scale gets them shrunk by
+/// monitor DPI / window DPI (one window spans every monitor, #125).
+#[derive(Clone, Copy)]
+struct Metrics { px: i32, fpx: f32, cell_w: i32, cell_h: i32, pad_top: i32, gap: i32, pad_bot: i32, pad_x: i32 }
+
+impl Metrics {
+    unsafe fn base(list: HWND) -> Metrics {
+        let (scale, fpx) = (crate::desktop_scale(), label_font_px());
+        let px = ui::sc(crate::desk_metrics::desktop_metrics(scale).0).max(1);
+        let sp = put(list, LVM_GETITEMSPACING, 0, 0) as u32;
+        let (cell_w, cell_h) = (((sp & 0xFFFF) as i32).max(px + ui::sc(28)), ((sp >> 16) as i32).max(px + ui::sc(36)));
+        let (pad_top, gap, pad_bot, pad_x) = tile_pads(ui::sc);
+        Metrics { px, fpx, cell_w, cell_h, pad_top, gap, pad_bot, pad_x }
+    }
+    fn scaled(self, f: f32) -> Metrics {
+        if (f - 1.0).abs() < 0.01 { return self; }
+        let s = |v: i32| ((v as f32 * f).round() as i32).max(1);
+        Metrics { px: s(self.px), fpx: (self.fpx * f).max(9.0), cell_w: s(self.cell_w), cell_h: s(self.cell_h), pad_top: s(self.pad_top), gap: s(self.gap), pad_bot: s(self.pad_bot), pad_x: s(self.pad_x) }
+    }
+    /// The label lines of every icon in a cell of this size, whatever its state: as many as fit below the icon, at most three.
+    fn lines(&self) -> u8 { label_lines(self.cell_h, self.px, self.fpx, self.pad_top, self.gap) }
+}
+
+/// Size factor of the monitor under list point (x, y): its DPI over the window's (1.0 on the monitor the window's DPI comes from).
+pub(crate) unsafe fn monitor_factor(list: HWND, x: i32, y: i32) -> f32 {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+    let mut p = POINT { x, y };
+    ClientToScreen(list, &mut p);
+    let (mut mx, mut my) = (0u32, 0u32);
+    let win = GetDpiForWindow(list);
+    if win == 0 || GetDpiForMonitor(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut mx, &mut my) != 0 || mx == 0 { return 1.0; }
+    (mx as f32 / win as f32).clamp(0.5, 2.0)
+}
+
 #[derive(Clone)]
-struct ItemLayout { idx: usize, name: String, sys_idx: i32, cx: i32, iy: i32, lbl_top: i32, max_lbl_w: i32, tile: RECT, sel: bool, drop_lit: bool, clip: u8 }
+struct ItemLayout { idx: usize, name: String, sys_idx: i32, cx: i32, iy: i32, lbl_top: i32, max_lbl_w: i32, tile: RECT, sel: bool, drop_lit: bool, clip: u8, m: Metrics }
 
 #[derive(Default)]
 struct DeskState {
@@ -80,6 +114,8 @@ thread_local! {
     static SURFACE: RefCell<Surface> = RefCell::new(Surface::default());
     static LABELS: RefCell<HashMap<LabelKey, CachedLabel>> = RefCell::new(HashMap::new());
     static SYS_FONT: RefCell<Option<(String, i32)>> = const { RefCell::new(None) };
+    static HT_OWN: Cell<bool> = const { Cell::new(false) }; // our own LVM_HITTEST: the list's geometry, not the tiles
+    static RIGHT_EMPTY: Cell<bool> = const { Cell::new(false) }; // a right press on empty space the list saw as an item
 }
 
 // ---------- Geometry & Gaussian Shadow Helpers ----------
@@ -94,15 +130,85 @@ fn rect_union(a: RECT, b: RECT) -> RECT {
     if rect_empty(a) { b } else if rect_empty(b) { a } else { RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) } }
 }
 
+/// A tile's paddings at a DPI (`sc` scales logical pixels): above the icon, between icon and label, below the label, and
+/// left and right of the label.
+pub(crate) fn tile_pads(sc: impl Fn(i32) -> i32) -> (i32, i32, i32, i32) { (sc(6), sc(5), sc(6), sc(4)) }
+
+/// Space between a cell's top and its tile's (the icon sits that far lower); desk places the list's items to match.
+pub(crate) fn tile_pad_top() -> i32 { tile_pads(ui::sc).0 }
+
+/// The most lines of a name under an icon; a longer name ends in an ellipsis.
+const MAX_LABEL_LINES: i32 = 3;
+
+/// What a tile leaves free at the bottom of its cell.
+const CELL_SPARE: i32 = 4;
+
+/// The height of one label line for a font of `fpx` pixels, as the label bitmaps lay text out.
+pub(crate) fn line_height(fpx: f32) -> i32 { ((fpx * 10.0).round() / 10.0 * 1.38).ceil() as i32 }
+
+/// The label lines a cell `cell_h` high has room for between the label's top and the cell's bottom, where the tile of the
+/// icon below starts: 1 to 3. Every state of an icon (plain, hovered, selected, in a marquee) shows this many.
+pub(crate) fn label_lines(cell_h: i32, px: i32, fpx: f32, pad_top: i32, gap: i32) -> u8 {
+    ((cell_h - pad_top - px - gap) / line_height(fpx).max(1)).clamp(1, MAX_LABEL_LINES) as u8
+}
+
+/// The least height a cell `cell_h` high may be fitted down to (desktop_row_spacing) and keep its label lines, here and on
+/// a monitor with a lower scale (Metrics::scaled rounds each size on its own: a pixel of room for that). `px` is the icon,
+/// `fpx` the label font, `sc` scales logical pixels to the window's DPI.
+pub(crate) fn least_cell_height(cell_h: i32, px: i32, fpx: f32, sc: impl Fn(i32) -> i32) -> i32 {
+    let (pad_top, gap, ..) = tile_pads(&sc);
+    let lines = label_lines(cell_h, px, fpx, pad_top, gap) as i32;
+    (pad_top + px + gap + lines * line_height(fpx) + sc(1)).min(cell_h)
+}
+
+/// The widest tile for an icon of `px` pixels (about 2.1 icons).
+fn tile_max_w(px: i32) -> i32 { (px + (px * 11) / 10).max(px + 34) }
+
+/// The most room the Wide step gives a label beside the icon, in label font sizes. The label text keeps its size while
+/// the icons grow, so 2.1 icons across only adds empty room for big icons (a 256 DIP icon on a 150 % display: an 824 px
+/// cell).
+const LABEL_ROOM: f32 = 7.0;
+
+/// The Wide step's tile: tile_max_w, with the room beside the icon at most LABEL_ROOM font sizes of `fpx`, but never less
+/// than `least_room` (what the 125 % icon had: the label font stops growing at 22 px, so on a display above 200 % the cap
+/// alone would narrow the cells of the sizes up to 125 %; with this floor they stay as they were on every display).
+fn wide_tile_w(px: i32, fpx: f32, least_room: i32) -> i32 {
+    (px + ((px * 11) / 10).min(((fpx * LABEL_ROOM) as i32).max(least_room))).max(px + 34)
+}
+
+/// The desktop's icon spacing steps (the "Icon spacing" menu).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Spacing { Compact, Normal, Wide }
+
+/// The icon cell of a spacing step in pixels, before the fit to the screen. Normal is the Windows 11 cell of the desktop
+/// size (`normal`, from desk_metrics): two label lines. Wide is as wide as the widest tile plus a gap (wide_tile_w) and
+/// tall enough for three label lines; Compact is as narrow as a tile can be and has one label line. No cell is smaller than Metrics::base
+/// keeps the cells. `px` is the icon, `fpx` the label font, `sc` scales logical pixels to the window's DPI.
+pub(crate) fn spacing_cell(sp: Spacing, normal: (i32, i32), px: i32, fpx: f32, sc: impl Fn(i32) -> i32) -> (i32, i32) {
+    let (pad_top, gap, pad_bot, _) = tile_pads(&sc);
+    // a cell whose tile holds the icon and `lines` label lines with all its paddings
+    let need = |lines: i32| pad_top + px + gap + lines * line_height(fpx) + pad_bot + CELL_SPARE;
+    let (min_w, min_h) = (px + sc(28), px + sc(36)); // what Metrics::base keeps the cells to
+    let (w, h) = match sp {
+        Spacing::Compact => (min_w.min(normal.0), need(1).min(normal.1)),
+        Spacing::Normal => normal,
+        Spacing::Wide => {
+            let least_room = sc(crate::desk_metrics::desktop_metrics(125).0) * 11 / 10;
+            (normal.0.max(wide_tile_w(px, fpx, least_room) + sc(12)), normal.1.max(need(3)))
+        }
+    };
+    (w.max(min_w), h.max(min_h))
+}
+
 /// Square-proportioned Win11 tile rect hugging the icon and actual wrapped label height.
 pub fn compute_tile_rect(cx: i32, iy: i32, icon_px: i32, cell_w: i32, cell_h: i32, text_h: i32, pad_top: i32, gap: i32, pad_bot: i32, cw: i32, ch: i32) -> (RECT, i32, i32) {
-    let max_w = (icon_px + (icon_px * 11) / 10).max(icon_px + 34);
+    let max_w = tile_max_w(icon_px);
     let min_w = icon_px + 26;
     let tile_w = (cell_w - 10).min(max_w).max(min_w).min(cell_w.max(min_w));
     let half_w = tile_w / 2;
     let lbl_top = iy + icon_px + gap;
     let tile_top = (iy - pad_top).max(1);
-    let max_bot = (tile_top + cell_h - 4).min(ch - 1).max(tile_top + icon_px + gap + 12);
+    let max_bot = (tile_top + cell_h - CELL_SPARE).min(ch - 1).max(tile_top + icon_px + gap + 12);
     let r = RECT { left: (cx - half_w).max(1), top: tile_top, right: (cx + half_w).min(cw - 1), bottom: (lbl_top + text_h + pad_bot).min(max_bot) };
     (r, tile_w, lbl_top)
 }
@@ -167,7 +273,7 @@ unsafe fn desktop_icon_font() -> (String, i32) {
     })
 }
 
-unsafe fn label_font_px() -> f32 {
+pub(crate) unsafe fn label_font_px() -> f32 {
     let (_, base_h) = desktop_icon_font();
     crate::desk_metrics::label_font_px(base_h, crate::desktop_scale())
 }
@@ -189,7 +295,7 @@ unsafe fn open_gp_font(font_px: f32) -> Option<(*mut GpFontFamily, *mut GpFont)>
 
 unsafe fn build_cached_label(key: &LabelKey) -> Option<CachedLabel> {
     let (font_px, max_w, pad) = (key.px10 as f32 / 10.0, key.max_w.max(24), 4i32);
-    let line_h = (font_px * 1.38).ceil() as i32;
+    let line_h = line_height(font_px);
     let max_h = (line_h * key.lines as i32).max(line_h);
     let (fam, font) = open_gp_font(font_px)?;
     let mut fmt: *mut GpStringFormat = ptr::null_mut();
@@ -376,34 +482,33 @@ unsafe fn refresh_layout(list: HWND, cw: i32, ch: i32) {
         });
         if drifted { RERENDER.set(true); }
     }
-    let font_px = label_font_px();
-    let icon_px = ui::sc(crate::desk_metrics::desktop_metrics(crate::desktop_scale()).0).max(1);
-    let sp = put(list, LVM_GETITEMSPACING, 0, 0) as u32;
-    let (cell_w, cell_h) = (((sp & 0xFFFF) as i32).max(icon_px + ui::sc(28)), ((sp >> 16) as i32).max(icon_px + ui::sc(36)));
+    let base = Metrics::base(list);
     let count = (put(list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize).min(rows_snap.len());
-    let (pad_top, gap, pad_bot, pad_x) = (ui::sc(6), ui::sc(5), ui::sc(6), ui::sc(4));
+
+    // the list never scrolls, so its view and client coordinates agree; the origin says by how much they would not
+    let mut o = POINT { x: 0, y: 0 };
+    put(list, LVM_GETORIGIN, 0, &mut o as *mut _ as isize);
 
     let mut items = Vec::with_capacity(count);
     for i in 0..count {
-        let mut ri = RECT { left: LVIR_ICON as i32, ..std::mem::zeroed() };
-        let (cx, iy) = if SendMessageW(list, LVM_GETITEMRECT, i, &mut ri as *mut _ as isize) != 0 && ri.right > ri.left {
-            ((ri.left + ri.right) / 2, (ri.top + ri.bottom - icon_px) / 2)
-        } else {
-            let mut pt = POINT { x: 0, y: 0 };
-            if SendMessageW(list, LVM_GETITEMPOSITION, i, &mut pt as *mut _ as isize) == 0 { continue; }
-            (pt.x + cell_w / 2, pt.y + ui::sc(4))
-        };
+        let (x, y) = desk::item_cell(list, i);
+        let (x, y) = (x - o.x, y - o.y);
+        let f = monitor_factor(list, x + 1, y + 1);
+        let m = base.scaled(f);
+        // the icon centred across its cell, its top where the tile starts; the cell and these offsets follow the monitor's
+        // scale (desk::Grid gives each monitor cells of that size; at the window's own scale this is where the list draws it)
+        let (cx, iy) = (x + m.cell_w / 2, y + m.pad_top);
         let st_bits = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32;
         let (sel, drop_lit) = ((st_bits & LVIS_SELECTED) != 0, (st_bits & LVIS_DROPHILITED) != 0);
-        let (_, tw, _) = compute_tile_rect(cx, iy, icon_px, cell_w, cell_h, 20, pad_top, gap, pad_bot, cw, ch);
-        let max_lbl_w = (tw - pad_x * 2).max(24);
+        let (_, tw, _) = compute_tile_rect(cx, iy, m.px, m.cell_w, m.cell_h, 20, m.pad_top, m.gap, m.pad_bot, cw, ch);
+        let max_lbl_w = (tw - m.pad_x * 2).max(24);
         let (ref raw, ref name, _, hdr, sys_idx) = rows_snap[i];
         let clip = if hdr || !crate::clipcue::any() { crate::clipcue::NONE } else { crate::clipcue::state(&dir.join(raw.as_str())) };
-        let text_h = ensure_label(name, max_lbl_w, font_px, if sel { 3 } else { 2 }).map_or((font_px * 1.4).ceil() as i32, |v| v.3);
-        let (tile, _, lbl_top) = compute_tile_rect(cx, iy, icon_px, cell_w, cell_h, text_h, pad_top, gap, pad_bot, cw, ch);
-        items.push(ItemLayout { idx: i, name: name.clone(), sys_idx, cx, iy, lbl_top, max_lbl_w, tile, sel, drop_lit, clip });
+        let text_h = ensure_label(name, max_lbl_w, m.fpx, m.lines()).map_or((m.fpx * 1.4).ceil() as i32, |v| v.3);
+        let (tile, _, lbl_top) = compute_tile_rect(cx, iy, m.px, m.cell_w, m.cell_h, text_h, m.pad_top, m.gap, m.pad_bot, cw, ch);
+        items.push(ItemLayout { idx: i, name: name.clone(), sys_idx, cx, iy, lbl_top, max_lbl_w, tile, sel, drop_lit, clip, m });
     }
-    STATE.with_borrow_mut(|s| { s.items = items; s.icon_px = icon_px; s.font_px = font_px; s.cw = cw; s.ch = ch; });
+    STATE.with_borrow_mut(|s| { s.items = items; s.icon_px = base.px; s.font_px = base.fpx; s.cw = cw; s.ch = ch; });
 }
 
 unsafe fn fill_bg_dirty(surf: &mut Surface, dirty: RECT, live: bool, cutouts: &[RECT]) {
@@ -480,7 +585,7 @@ unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: Option<HDC>
     // Pre-warm shell icons before borrowing SURFACE: SHGetImageList / GetIcon can pump COM messages (#722).
     for it in &items {
         if rects_intersect(rect_inflate(it.tile, 6), dirty) {
-            let _ = desk_icons::ensure_cached(it.sys_idx, icon_px);
+            let _ = desk_icons::ensure_cached(it.sys_idx, it.m.px); // each icon at its own monitor's size
         }
     }
     if let Some((sys_idx, _, _)) = drag_ghost {
@@ -514,12 +619,13 @@ unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: Option<HDC>
                     else if it.sel { draw_rounded_rect(g, it.tile, rad, 0x3DFF_FFFF, Some((0x7AFF_FFFF, 1.0))); }
                     else if is_hot { draw_rounded_rect(g, it.tile, rad, 0x24FF_FFFF, Some((0x3DFF_FFFF, 1.0))); }
 
-                    let gp_icon = desk_icons::get_cached(it.sys_idx, icon_px);
-                    if !gp_icon.is_null() && it.clip == crate::clipcue::CUT { draw_faded(g, gp_icon, it.cx - icon_px / 2, it.iy, icon_px); } // cut: half-faded, like Explorer
-                    else if !gp_icon.is_null() { GdipDrawImageRectI(g, gp_icon as *mut GpImage, it.cx - icon_px / 2, it.iy, icon_px, icon_px); }
+                    let ipx = it.m.px;
+                    let gp_icon = desk_icons::get_cached(it.sys_idx, ipx);
+                    if !gp_icon.is_null() && it.clip == crate::clipcue::CUT { draw_faded(g, gp_icon, it.cx - ipx / 2, it.iy, ipx); } // cut: half-faded, like Explorer
+                    else if !gp_icon.is_null() { GdipDrawImageRectI(g, gp_icon as *mut GpImage, it.cx - ipx / 2, it.iy, ipx, ipx); }
                     if it.clip == crate::clipcue::COPY { draw_rounded_rect(g, it.tile, rad, 0, Some((argb(150, accent), 1.0))); } // copied: a thin accent outline
                     if !(edit_snap.is_some() && it.sel) {
-                        if let Some((lbl, lw, lh, _, pad)) = ensure_label(&it.name, it.max_lbl_w, font_px, if it.sel { 3 } else { 2 }) {
+                        if let Some((lbl, lw, lh, _, pad)) = ensure_label(&it.name, it.max_lbl_w, it.m.fpx, it.m.lines()) {
                             GdipDrawImageRectI(g, lbl as *mut GpImage, it.cx - lw / 2, it.lbl_top - pad, lw, lh);
                         }
                     }
@@ -581,23 +687,33 @@ unsafe fn current_selection(list: HWND) -> Vec<usize> {
 unsafe fn hit_item(list: HWND, pt: POINT) -> isize {
     let cached = STATE.with_borrow(|s| (!s.items.is_empty()).then(|| s.items.iter().find(|it| pt.x >= it.tile.left && pt.x < it.tile.right && pt.y >= it.tile.top && pt.y < it.tile.bottom).map_or(-1, |it| it.idx as isize)));
     if let Some(hit) = cached { return hit; }
-    let mut ht: LVHITTESTINFO = std::mem::zeroed();
-    ht.pt = pt;
-    SendMessageW(list, LVM_HITTEST, 0, &mut ht as *mut _ as isize)
+    list_hit(list, pt)
 }
 
-unsafe fn remap_tile_lp(list: HWND, lp: LPARAM, hit: isize) -> LPARAM {
+/// The list control's own hit test (its uniform geometry), bypassing the tile answer below.
+unsafe fn list_hit(list: HWND, pt: POINT) -> isize {
     let mut ht: LVHITTESTINFO = std::mem::zeroed();
-    ht.pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
-    if SendMessageW(list, LVM_HITTEST, 0, &mut ht as *mut _ as isize) >= 0 { return lp; }
-    STATE.with_borrow(|s| s.items.iter().find(|it| it.idx as isize == hit).map_or(lp, |it| ((((it.iy + s.icon_px / 2) as u16) as isize) << 16) | (it.cx as u16) as isize))
+    ht.pt = pt;
+    HT_OWN.set(true);
+    let r = SendMessageW(list, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+    HT_OWN.set(false);
+    r
+}
+
+/// A click on tile `hit` is handed to the list at a point where the list itself sees that item: the list lays icons out at
+/// one size, the tiles follow each monitor's scale, so near a tile's edge the list may see nothing or a neighbour.
+unsafe fn remap_tile_lp(list: HWND, lp: LPARAM, hit: isize) -> LPARAM {
+    let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+    if list_hit(list, pt) == hit { return lp; }
+    let mut ri = RECT { left: LVIR_ICON as i32, ..std::mem::zeroed() };
+    if hit >= 0 && SendMessageW(list, LVM_GETITEMRECT, hit as usize, &mut ri as *mut _ as isize) != 0 && ri.right > ri.left {
+        return ((((ri.top + ri.bottom) / 2) as u16 as isize) << 16) | (((ri.left + ri.right) / 2) as u16 as isize);
+    }
+    STATE.with_borrow(|s| s.items.iter().find(|it| it.idx as isize == hit).map_or(lp, |it| ((((it.iy + it.m.px / 2) as u16) as isize) << 16) | (it.cx as u16) as isize))
 }
 
 unsafe fn update_marquee_selection(list: HWND, mr: RECT, base: &[usize]) -> RECT {
-    let sp = put(list, LVM_GETITEMSPACING, 0, 0) as u32;
-    let (cw, ch, px, fpx) = STATE.with_borrow(|s| (s.cw, s.ch, s.icon_px.max(1), s.font_px.max(10.0)));
-    let (cell_w, cell_h) = (((sp & 0xFFFF) as i32).max(px + ui::sc(28)), ((sp >> 16) as i32).max(px + ui::sc(36)));
-    let (pad_top, gap, pad_bot) = (ui::sc(6), ui::sc(5), ui::sc(6));
+    let (cw, ch) = STATE.with_borrow(|s| (s.cw, s.ch));
     let (mut changes, mut dirty) = (vec![], RECT { left: 0, top: 0, right: 0, bottom: 0 });
     STATE.with_borrow_mut(|s| {
         for it in &mut s.items {
@@ -605,8 +721,9 @@ unsafe fn update_marquee_selection(list: HWND, mr: RECT, base: &[usize]) -> RECT
             if want != it.sel {
                 let old = it.tile;
                 it.sel = want;
-                let th = ensure_label(&it.name, it.max_lbl_w, fpx, if want { 3 } else { 2 }).map_or((fpx * 1.4).ceil() as i32, |v| v.3);
-                let (new_r, _, lbl_top) = compute_tile_rect(it.cx, it.iy, px, cell_w, cell_h, th, pad_top, gap, pad_bot, cw, ch);
+                let m = it.m;
+                let th = ensure_label(&it.name, it.max_lbl_w, m.fpx, m.lines()).map_or((m.fpx * 1.4).ceil() as i32, |v| v.3);
+                let (new_r, _, lbl_top) = compute_tile_rect(it.cx, it.iy, m.px, m.cell_w, m.cell_h, th, m.pad_top, m.gap, m.pad_bot, cw, ch);
                 it.tile = new_r; it.lbl_top = lbl_top;
                 dirty = rect_union(dirty, rect_inflate(rect_union(old, new_r), 6));
                 changes.push((it.idx, want));
@@ -628,6 +745,21 @@ unsafe fn update_marquee_selection(list: HWND, mr: RECT, base: &[usize]) -> RECT
 unsafe extern "system" fn desk_list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
     match m {
+        // the desktop's own code asks the list what is under a point (drops onto a folder, the context menu): answer with
+        // the tiles as drawn, which follow each monitor's scale
+        LVM_HITTEST if !HT_OWN.get() && lp != 0 => {
+            let hit = STATE.with_borrow(|s| (!s.items.is_empty()).then(|| {
+                let p = (*(lp as *const LVHITTESTINFO)).pt;
+                s.items.iter().find(|it| p.x >= it.tile.left && p.x < it.tile.right && p.y >= it.tile.top && p.y < it.tile.bottom).map_or(-1, |it| it.idx as isize)
+            }));
+            if let Some(hit) = hit {
+                let info = &mut *(lp as *mut LVHITTESTINFO);
+                info.iItem = hit as i32;
+                info.iSubItem = 0;
+                info.flags = if hit >= 0 { LVHT_ONITEMICON } else { LVHT_NOWHERE };
+                return hit;
+            }
+        }
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
             if LIVE_MODE.get() { ValidateRect(h, ptr::null()); render_core(h, None, None); }
@@ -645,7 +777,9 @@ unsafe extern "system" fn desk_list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM,
         WM_PRINTCLIENT if !LIVE_MODE.get() => { if !(wp as HDC).is_null() { render_core(h, None, Some(wp as HDC)); } return 0; }
         WM_DESK_RENDER => { STATE.with_borrow_mut(|s| s.pending = false); render_core(h, None, None); return 0; }
         WM_SIZE => { let r = DefSubclassProc(h, m, wp, lp); mark_surface_dirty(); render_core(h, None, None); return r; }
-        WM_LBUTTONDOWN => {
+        // a double-click on empty space is a press there too: handed to the list it could open the item the list's own,
+        // larger boxes reach between the smaller tiles of a monitor with a lower scale
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let hit = hit_item(h, pt);
             if hit < 0 {
                 SetFocus(h); SetCapture(h);
@@ -669,11 +803,38 @@ unsafe extern "system" fn desk_list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM,
             request_render(h);
             return r;
         }
-        WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
+        WM_RBUTTONDOWN => {
+            RIGHT_EMPTY.set(false);
             let hit = hit_item(h, pt);
+            if hit < 0 && list_hit(h, pt) >= 0 {
+                // empty space as drawn, an item for the list: handed over, the list would select that item or start a
+                // right-drag box. Do what it does on empty space instead; the menu opens on release, as it would.
+                SetFocus(h);
+                if GetKeyState(VK_CONTROL as i32) >= 0 {
+                    let mut dirty = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    SUPPRESS_POST.set(true);
+                    let mut it: LVITEMW = std::mem::zeroed(); it.stateMask = LVIS_SELECTED;
+                    put(h, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
+                    SUPPRESS_POST.set(false);
+                    STATE.with_borrow_mut(|s| for it in &mut s.items { if it.sel { it.sel = false; dirty = rect_union(dirty, rect_inflate(it.tile, 6)); } });
+                    if !rect_empty(dirty) { render_core(h, Some(dirty), None); }
+                }
+                SetCapture(h); // the release comes here even off the window
+                RIGHT_EMPTY.set(true); // after SetCapture: a capture change clears it
+                return 0;
+            }
             let r = DefSubclassProc(h, m, wp, if hit >= 0 { remap_tile_lp(h, lp, hit) } else { lp });
             request_render(h);
             return r;
+        }
+        WM_RBUTTONUP if RIGHT_EMPTY.get() => {
+            RIGHT_EMPTY.set(false);
+            if GetCapture() == h { ReleaseCapture(); }
+            let mut at = pt;
+            ClientToScreen(h, &mut at);
+            SendMessageW(GetParent(h), WM_CONTEXTMENU, h as usize, (((at.y as u16) as isize) << 16) | (at.x as u16) as isize);
+            request_render(h);
+            return 0;
         }
         WM_MOUSEMOVE => {
             let step = STATE.with_borrow_mut(|s| s.marquee.as_mut().map(|(st, cur)| { let old = norm_rect(*st, *cur); *cur = pt; (old, norm_rect(*st, pt), s.marquee_base.clone()) }));
@@ -705,6 +866,8 @@ unsafe extern "system" fn desk_list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM,
             return DefSubclassProc(h, m, wp, lp);
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            // capture lost before the right release (Alt+Tab, another window): no menu for a later stray release
+            if m == WM_CAPTURECHANGED { RIGHT_EMPTY.set(false); }
             if let Some((a, b)) = STATE.with_borrow_mut(|s| { s.marquee_base.clear(); s.marquee.take() }) {
                 if m == WM_LBUTTONUP && GetCapture() == h { ReleaseCapture(); }
                 render_core(h, Some(rect_inflate(norm_rect(a, b), 4)), None);
@@ -776,6 +939,119 @@ mod tests {
         assert_eq!(w1, w2);
         assert!((90..=110).contains(&w1));
         assert!((r1.bottom - r1.top) < (r2.bottom - r2.top));
+    }
+
+    type Sc = Box<dyn Fn(i32) -> i32>;
+
+    /// The default cells of every desktop size (desk_metrics) on a 100 % and a 150 % primary display with the usual icon
+    /// title font (9 pt: 12 and 18 px): `sc` scales logical pixels, then the icon, the cell and the label font in pixels,
+    /// and the size factors of the other monitors (125 % and 100 % next to 150 %; none is lower than 100 %).
+    fn default_cells() -> Vec<(Sc, i32, (i32, i32), f32, Vec<f32>)> {
+        let mut out: Vec<(Sc, i32, (i32, i32), f32, Vec<f32>)> = vec![];
+        for (k, base_h, factors) in [(1.0f32, 12, vec![1.0]), (1.5, 18, vec![1.0, 120.0 / 144.0, 96.0 / 144.0])] {
+            for scale in crate::desk_metrics::DESKTOP_SIZES {
+                let sc = move |v: i32| (v as f32 * k).round() as i32;
+                let (icon, cx, cy) = crate::desk_metrics::desktop_metrics(scale);
+                out.push((Box::new(sc), sc(icon), (sc(cx), sc(cy)), crate::desk_metrics::label_font_px(base_h, scale), factors.clone()));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_icon_state_shows_the_same_label_lines_and_they_fit_in_the_cell() {
+        for (sc, px, (w, h), fpx, factors) in default_cells() {
+            let (pad_top, gap, pad_bot, pad_x) = tile_pads(&sc);
+            let least = least_cell_height(h, px, fpx, &sc);
+            assert!(least <= h);
+            // the cell as asked for, and as the fit to the screen may shrink it
+            for cell_h in [h, least] {
+                let base = Metrics { px, fpx, cell_w: w, cell_h, pad_top, gap, pad_bot, pad_x };
+                for &f in &factors {
+                    let m = base.scaled(f);
+                    // two lines, as unselected names had before; a selected name no longer grows into the icon below
+                    assert_eq!(m.lines(), 2, "{px} px icon, {cell_h} px cell at {f}");
+                    let text_h = m.lines() as i32 * line_height(m.fpx);
+                    let (tile, _, lbl_top) = compute_tile_rect(500, 100 + m.pad_top, m.px, m.cell_w, m.cell_h, text_h, m.pad_top, m.gap, m.pad_bot, 4000, 3000);
+                    assert!(lbl_top + text_h <= 100 + m.cell_h, "{px} px icon at {f}: the label ends inside its cell");
+                    // the tile keeps a few pixels free at the cell's bottom, which may cut into the last line's descent
+                    assert!(tile.bottom + 4 >= lbl_top + text_h, "{px} px icon at {f}: the tile holds the label");
+                    assert!(tile.top >= 100 && tile.bottom <= 100 + m.cell_h, "{px} px icon at {f}: the tile stays in its cell");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_stays_near_normal_for_big_icons_and_is_unchanged_up_to_125() {
+        for (sc, px, normal, fpx, _) in default_cells() {
+            let wide = spacing_cell(Spacing::Wide, normal, px, fpx, &sc);
+            if px <= sc(64) {
+                assert_eq!(wide.0, normal.0.max(tile_max_w(px) + sc(12)), "{px} px icon: the cell it had before");
+            }
+            let room = ((fpx * LABEL_ROOM) as i32).max(sc(64) * 11 / 10);
+            assert!(wide.0 > normal.0 && wide.0 <= normal.0.max(px + room + sc(12)), "{px} px icon");
+        }
+        // displays above 200 % with a 9 pt font: the label font stops at 22 px, and Wide up to 125 % still keeps its cell
+        // (at 300 %, 125 %: 439 px across)
+        for (k, base_h) in [(2.25f32, 27), (2.5, 30), (3.0, 36), (3.5, 42)] {
+            let sc = move |v: i32| (v as f32 * k).round() as i32;
+            for scale in [75, 85, 100, 125] {
+                let (icon, cx, cy) = crate::desk_metrics::desktop_metrics(scale);
+                let (px, normal, fpx) = (sc(icon), (sc(cx), sc(cy)), crate::desk_metrics::label_font_px(base_h, scale));
+                assert_eq!(spacing_cell(Spacing::Wide, normal, px, fpx, sc).0, normal.0.max(tile_max_w(px) + sc(12)), "{scale} % at {k}");
+            }
+        }
+        let (icon, cx, cy) = crate::desk_metrics::desktop_metrics(125);
+        assert_eq!(spacing_cell(Spacing::Wide, (cx * 3, cy * 3), icon * 3, crate::desk_metrics::label_font_px(36, 125), |v| v * 3).0, 439);
+        // 256 DIP icons on a 150 % display (384 px, 16.2 px labels): 824 px across before, 515 now (Normal: 426)
+        let sc = |v: i32| (v as f32 * 1.5).round() as i32;
+        let (icon, cx, cy) = crate::desk_metrics::desktop_metrics(500);
+        assert_eq!(tile_max_w(sc(icon)) + sc(12), 824);
+        assert_eq!(spacing_cell(Spacing::Wide, (sc(cx), sc(cy)), sc(icon), 16.2, sc).0, 515);
+        assert_eq!(spacing_cell(Spacing::Normal, (sc(cx), sc(cy)), sc(icon), 16.2, sc).0, 426);
+    }
+
+    #[test]
+    fn label_lines_follow_the_cell_height() {
+        let (px, fpx, pad_top, gap) = (72, 16.2, 9, 8);
+        let line = line_height(fpx);
+        assert_eq!(line, 23);
+        assert_eq!(label_lines(0, px, fpx, pad_top, gap), 1); // one line at least
+        assert_eq!(label_lines(pad_top + px + gap + 2 * line, px, fpx, pad_top, gap), 2);
+        assert_eq!(label_lines(pad_top + px + gap + 2 * line - 1, px, fpx, pad_top, gap), 1);
+        assert_eq!(label_lines(pad_top + px + gap + 3 * line, px, fpx, pad_top, gap), 3);
+        assert_eq!(label_lines(1000, px, fpx, pad_top, gap), 3); // three at most
+        // the default cell of a 150 % display (147 px) may still be fitted down to 137 px: two lines and a pixel to spare
+        assert_eq!(least_cell_height(147, px, fpx, |v| (v as f32 * 1.5).round() as i32), 137);
+    }
+
+    #[test]
+    fn spacing_steps_show_one_two_and_three_label_lines() {
+        for (sc, px, normal, fpx, factors) in default_cells() {
+            let cells = [Spacing::Compact, Spacing::Normal, Spacing::Wide].map(|sp| spacing_cell(sp, normal, px, fpx, &sc));
+            assert_eq!(cells[1], normal, "Normal is the Windows 11 cell");
+            assert!(cells[0].0 <= cells[1].0 && cells[1].0 < cells[2].0, "{px} px icon: each step is no wider than the next");
+            assert!(cells[0].1 < cells[1].1 && cells[1].1 < cells[2].1, "{px} px icon: each step is shorter than the next");
+            let (pad_top, gap, pad_bot, pad_x) = tile_pads(&sc);
+            for ((w, h), lines) in cells.into_iter().zip([1, 2, 3]) {
+                let least = least_cell_height(h, px, fpx, &sc);
+                // the cell as asked for, and as the fit to the screen may shrink it, here and on the other monitors
+                for cell_h in [h, least] {
+                    let base = Metrics { px, fpx, cell_w: w, cell_h, pad_top, gap, pad_bot, pad_x };
+                    for &f in &factors {
+                        let m = base.scaled(f);
+                        assert_eq!(m.lines(), lines, "{px} px icon, {w} x {cell_h} px cell at {f}");
+                        let (_, tw, _) = compute_tile_rect(500, 100 + m.pad_top, m.px, m.cell_w, m.cell_h, 20, m.pad_top, m.gap, m.pad_bot, 4000, 3000);
+                        assert!(tw <= tile_max_w(m.px) && tw <= m.cell_w, "{px} px icon at {f}: the tile fits across its cell");
+                    }
+                }
+            }
+        }
+        // a 150 % display at the default desktop size: 72 px icons, 16.2 px labels
+        let sc = |v: i32| (v as f32 * 1.5).round() as i32;
+        let steps = [Spacing::Compact, Spacing::Normal, Spacing::Wide].map(|sp| spacing_cell(sp, (117, 147), 72, 16.2, sc));
+        assert_eq!(steps, [(114, 126), (117, 147), (169, 171)]);
     }
 
     #[test]
