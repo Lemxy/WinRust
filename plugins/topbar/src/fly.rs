@@ -610,7 +610,9 @@ pub fn close() {
         GHOST.set((h, now_ms(), FIN.get()));
         KillTimer(h, 1);
         KillTimer(h, 2);
-        SetTimer(h, 3, 15, None);
+        hi_res_timer(HI_RES_FLY_OPEN, false); // the opening window is now the ghost
+        hi_res_timer(HI_RES_FLY_GHOST, true);
+        SetTimer(h, 3, ANIM_TIMER_MS, None);
     }
 }
 
@@ -622,6 +624,7 @@ pub fn close_now() {
 
 unsafe fn kill_ghost() {
     let (g, _, _) = GHOST.replace((null_mut(), 0, (0, 0)));
+    hi_res_timer(HI_RES_FLY_GHOST, false);
     if !g.is_null() {
         DestroyWindow(g);
     }
@@ -643,6 +646,7 @@ unsafe fn anim_step(hw: HWND) {
             if hw == FH.get() {
                 let (x, y) = FIN.get();
                 SetWindowPos(hw, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                hi_res_timer(HI_RES_FLY_OPEN, false);
             }
             KillTimer(hw, 3);
         }
@@ -663,6 +667,7 @@ unsafe fn anim_step(hw: HWND) {
         SetWindowPos(hw, null_mut(), x, y + ((1.0 - p) * sc(14) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if now.saturating_sub(T0.get()) >= 220 {
             KillTimer(hw, 3);
+            hi_res_timer(HI_RES_FLY_OPEN, false);
         }
     } else {
         KillTimer(hw, 3);
@@ -873,10 +878,14 @@ pub fn toggle(k: Kind) {
             force_fg(hw);
         }
         crate::liquid::note("open: focused");
+        if k == Kind::Start {
+            T0.set(now_ms());
+        }
         if matches!(k, Kind::Quick | Kind::Wifi | Kind::Cal) {
             SetTimer(hw, 1, 1000, None);
         }
-        SetTimer(hw, 3, 15, None);
+        hi_res_timer(HI_RES_FLY_OPEN, true);
+        SetTimer(hw, 3, ANIM_TIMER_MS, None);
     }
 }
 
