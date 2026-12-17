@@ -139,6 +139,7 @@ enum Cmd {
     PickUpdate(String),
     Wallpaper,
     DefaultApps,
+    Url(String),
 }
 
 const CONFIRM_SECS: u32 = 15;

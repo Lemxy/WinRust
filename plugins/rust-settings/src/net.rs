@@ -155,6 +155,20 @@ fn internet() -> Vec<(windows::core::GUID, bool)> {
     out
 }
 
+/// True when an adapter is up but Windows sees no internet through it: the state a captive portal leaves behind.
+/// Runs on the portal probe's own thread, so it sets up COM for that thread.
+pub fn offline() -> bool {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let r = adapters().iter().any(|a| a.up && a.internet == Some(false));
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        r
+    }
+}
+
 /// "{GUID}" as GetAdaptersAddresses names an adapter.
 fn guid_of(name: &str) -> Option<windows::core::GUID> {
     let h = name.trim_matches(|c| c == '{' || c == '}').replace('-', "");

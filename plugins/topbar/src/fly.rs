@@ -43,6 +43,7 @@ enum Act {
     WifiMore,
     Net(usize),
     NetOff, // the connected network's Disconnect button (shown on hover)
+    Portal, // the captive portal's login link, inside the connected network's card
     Ctx(u8), // an item of the Wi-Fi panel's right-click menu
     Settings(&'static str),
     Menu(u8),
@@ -446,6 +447,9 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             if let Some(i) = NETS.with_borrow(|n| n.iter().position(|n| n.connected)) {
                 let (t, b) = rows[i];
                 v.push((r(w - 12 - 108, t + 14, w - 24, b - 14), Act::NetOff));
+                if winrust_common::portal::current().is_some() {
+                    v.push((r(12, t + 60, w - 120, b), Act::Portal));
+                }
             }
             v.push((r(w - 58, 18, w - 16, 42), Act::WifiSwitch));
             if NETS.with_borrow(|n| !n.is_empty()) || WIFI.get() >= 0 {
@@ -829,6 +833,15 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             slide(a, x, rect);
         }
         Act::WifiMore => toggle(Kind::Wifi),
+        Act::Portal => {
+            if let Some(u) = winrust_common::portal::current() {
+                // directly through the shell: the browser is the registered handler of http/https (explorer.exe would
+                // not know the URL). The column is the browser's own window, so AllowSetForegroundWindow above covers it.
+                use windows_sys::Win32::UI::Shell::ShellExecuteW;
+                ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&u).as_ptr(), null(), null(), SW_SHOWNORMAL);
+                close();
+            }
+        }
         Act::WifiScan => {
             SCAN_SPIN.set(now_ms());
             SCAN_NETWORKS.set(true);
