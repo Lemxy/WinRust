@@ -24,7 +24,9 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
         let view = if desk() { LVS_ICON | WS_CLIPCHILDREN } else { LVS_REPORT };
         let mut glist: HWND = ptr::null_mut();
         let mut ghiml: isize = 0;
-        let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | view | if desk() { 0 } else { LVS_OWNERDATA } | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
+        // the desktop list never scrolls: a scrollable icon view starts its view at the topmost icon, which drew every icon
+        // that far too high (the first row above the screen)
+        let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | view | if desk() { LVS_NOSCROLL } else { LVS_OWNERDATA } | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
         put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
         let mut fi: SHFILEINFOW = std::mem::zeroed();
         let il = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
@@ -389,6 +391,10 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                 let e = SendMessageW(list, LVM_GETEDITCONTROL, 0, 0) as HWND;
                 if e != 0 as HWND {
                     LABEL_OLD.store(SetWindowLongPtrW(e, GWLP_WNDPROC, label_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
+                    if desk() && let Some(i) = idx {
+                        // over the drawn label, in the font size of that monitor; the drawn label hides under it
+                        begin_desk_rename(list, e, i, desk_alpha::rename_fit(i), desk_alpha::label_font_px());
+                    }
                     if let (Some(i), Some((_, is_dir, name))) = (idx, row) {
                         if desk() { ui::select_rename_stem(e, is_dir, &name); } // only the stem: no details-view alignment on the desktop (#682)
                         else { ui::begin_rename(list, e, i, is_dir, &name); }
@@ -423,7 +429,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                         PostMessageW(h, WM_APP, 0, 0); // reload after the edit control is gone
                     }
                 }
-                if desk() { desk_alpha::request_render(list); }
+                if desk() { desk_alpha::set_editing(list, None); }
             }
             _ => {}
         }
