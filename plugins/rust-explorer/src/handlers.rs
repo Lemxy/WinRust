@@ -276,28 +276,35 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                 if ST.with_borrow(|st| st.thumbs) { ui::thumb_spacing(list); } // rows moved: fit their labels again
                 put(list, LVM_REDRAWITEMS, 0, n as isize - 1);
             }
-            LVN_BEGINDRAG => {
+            LVN_BEGINDRAG | LVN_BEGINRDRAG => {
+                let right = nm.code == LVN_BEGINRDRAG;
+                if right {
+                    let row = (*(lp as *const NMLISTVIEW)).iItem;
+                    if row < 0 { return 0; }
+                    listing::select_for_menu(list, row);
+                }
                 let (_, _, paths) = selected();
+                // Never offer persistent links to temporary archive extractions or virtual items.
+                if right && (paths.is_empty() || in_zip() || paths.iter().any(sh::is_portable)) { return 0; }
                 let paths = match real_paths(&paths) { Ok(p) => p, Err(e) => { warn(h, &e); return 0; } }; // out of a zip: real files first
-                drag_log(&format!("BEGINDRAG desk={} selected={}", desk(), paths.len()));
                 if desk() && paths.is_empty() { // only the Recycle Bin: no file for OLE (#261)
                     let p = (*(lp as *const NMLISTVIEW)).ptAction;
                     desk::drag_start((p.x, p.y));
                     desk::drag_icon(h, list);
                 }
                 if !paths.is_empty() {
-                    if desk() { let p = (*(lp as *const NMLISTVIEW)).ptAction; desk::drag_start((p.x, p.y)); }
+                    if desk() && !right { let p = (*(lp as *const NMLISTVIEW)).ptAction; desk::drag_start((p.x, p.y)); }
                     let drag_bmp = if desk() {
                         let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
                         let sys = usize::try_from(i).map_or(-1, row_icon);
                         let px = ui::sc(desk_metrics::desktop_metrics(desktop_scale()).0).max(1);
                         (sys >= 0).then(|| desk_icons::make_drag_hbitmap(sys, px, paths.len()))
                     } else { None };
-                    let r = sh::drag(h, list as _, &paths, drag_bmp);
-                    drag_log(&format!("drag finished: {r:?}"));
+                    if let Err(e) = sh::drag(h, list as _, &paths, drag_bmp, right) {
+                        warn(h, &e.message());
+                    }
                     // dropped on the desktop itself: the icons were moved (or went into a folder icon), no reload needed
-                    let handled = desk() && desk::drag_end(h, list);
-                    drag_log(&format!("moved on the desktop: {handled}"));
+                    let handled = desk() && !right && desk::drag_end(h, list);
                     if !handled { reload(h); }
                 }
             }

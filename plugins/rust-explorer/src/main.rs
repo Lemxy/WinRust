@@ -31,6 +31,7 @@ mod zipx; // our own ZIP engine (deflate, inflate, container)
 mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress in the status line)
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
 mod menu; // the folder's own menu, painted in our colours
+mod right_drag;
 mod preview; // the picture next to the pointer over pictures and videos
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
@@ -254,6 +255,7 @@ mod wall {
 
 /// Shell integration through COM (windows crate): file operations, context menu, drag and drop.
 mod sh {
+    use super::right_drag;
     use std::{cell::RefCell, ffi::c_void, os::windows::ffi::OsStrExt, path::{Path, PathBuf}};
     use windows::{core::*, Win32::{Foundation::*, System::{Com::*, DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW}, Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock}, Ole::*, SystemServices::MODIFIERKEYS_FLAGS}, UI::{Shell::{Common::ITEMIDLIST, *}, WindowsAndMessaging::*}}};
 
@@ -669,17 +671,35 @@ mod sh {
         }
     }
 
-    /// Puts `paths` on the system clipboard like Explorer: the shell's own data object plus the "Preferred DropEffect"
-    /// marker (copy or cut), so Ctrl+V works in a real Explorer window and in other file managers.
+    // A drag may leave one process and enter another only after button-up.
+    // Carry the intent on this data object, never on the system clipboard.
+    const RIGHT_DRAG: PCWSTR = w!("WinRust.Explorer.RightDrag");
+
+    fn set_dword(data: &IDataObject, name: PCWSTR, value: u32) -> Result<()> {
+        unsafe {
+            let id = RegisterClipboardFormatW(name);
+            if id == 0 { return Err(Error::from_thread()); }
+            let fmt = FORMATETC { cfFormat: id as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+            let hg = GlobalAlloc(GMEM_MOVEABLE, 4)?;
+            let mut med = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: hg }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
+            let slot = GlobalLock(hg).cast::<u32>();
+            if slot.is_null() {
+                let err = Error::from_thread();
+                ReleaseStgMedium(&mut med);
+                return Err(err);
+            }
+            *slot = value;
+            let _ = GlobalUnlock(hg);
+            // Ownership transfers only on success.
+            data.SetData(&fmt, &med, true).inspect_err(|_| ReleaseStgMedium(&mut med))
+        }
+    }
+
+    /// Mark the shell data object for copy or cut so Ctrl+V works in other file managers.
     pub fn clip_set(h: *mut c_void, paths: &[PathBuf], cut: bool) -> Result<()> {
         unsafe {
             let data: IDataObject = ui(HWND(h), paths)?;
-            let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-            let hg = GlobalAlloc(GMEM_MOVEABLE, 4)?;
-            *(GlobalLock(hg) as *mut u32) = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
-            let _ = GlobalUnlock(hg);
-            let med = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: hg }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
-            data.SetData(&fmt, &med, true)?; // the data object owns the memory from here
+            set_dword(&data, w!("Preferred DropEffect"), if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 })?;
             OleSetClipboard(&data)
         }
     }
@@ -1019,10 +1039,14 @@ mod sh {
     }
 
     /// Starts an OLE drag of `paths` with an Explorer-style translucent drag ghost (blocks until dropped).
-    pub fn drag(h: *mut c_void, list: *mut c_void, paths: &[PathBuf], drag_bmp: Option<(*mut c_void, i32, i32)>) -> Result<()> {
+    pub fn drag(h: *mut c_void, list: *mut c_void, paths: &[PathBuf], drag_bmp: Option<(*mut c_void, i32, i32)>, right: bool) -> Result<()> {
         unsafe {
             let hwnd = HWND(h);
-            let data: IDataObject = ui(hwnd, paths)?;
+            let data: IDataObject = ui(hwnd, paths).inspect_err(|_| {
+                if let Some((hbmp, ..)) = drag_bmp.filter(|(b, ..)| !b.is_null()) {
+                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(hbmp));
+                }
+            })?;
             if let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) {
                 if let Some((hbmp, bw, bh)) = drag_bmp.filter(|(b, w, h)| !b.is_null() && *w > 0 && *h > 0) {
                     let shdi = SHDRAGIMAGE { sizeDragImage: SIZE { cx: bw, cy: bh }, ptOffset: POINT { x: bw / 2, y: bh / 2 }, hbmpDragImage: windows::Win32::Graphics::Gdi::HBITMAP(hbmp), crColorKey: COLORREF(0x00FF_00FF) };
@@ -1033,6 +1057,7 @@ mod sh {
             } else if let Some((hbmp, ..)) = drag_bmp.filter(|(b, ..)| !b.is_null()) {
                 let _ = windows::Win32::Graphics::Gdi::DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(hbmp));
             }
+            if right { set_dword(&data, RIGHT_DRAG, 1)?; }
             SHDoDragDrop(Some(hwnd), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)?;
             Ok(())
         }
@@ -1047,7 +1072,8 @@ mod sh {
             for i in 0..DragQueryFileW(hd, u32::MAX, None) {
                 let mut buf = vec![0u16; DragQueryFileW(hd, i, None) as usize + 1];
                 let n = DragQueryFileW(hd, i, Some(&mut buf)) as usize;
-                out.push(PathBuf::from(String::from_utf16_lossy(&buf[..n])));
+                use std::os::windows::ffi::OsStringExt;
+                if n != 0 { out.push(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))); }
             }
             ReleaseStgMedium(&mut med);
             Ok(out)
@@ -1055,7 +1081,10 @@ mod sh {
     }
 
     #[implement(IDropTarget)]
-    struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, lit: std::cell::Cell<isize>, helper: Option<IDropTargetHelper> }
+    struct DropT {
+        main: isize, own: isize, dragged: RefCell<Vec<PathBuf>>, lit: std::cell::Cell<isize>,
+        helper: Option<IDropTargetHelper>, right: right_drag::Gesture,
+    }
 
     /// Same drive moves, another drive copies, Ctrl forces a copy, Shift a move, like Explorer.
     fn copies(k: MODIFIERKEYS_FLAGS, from: Option<&PathBuf>, to: &std::path::Path) -> bool {
@@ -1118,12 +1147,12 @@ mod sh {
         unsafe fn offer(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) {
             let to = self.target(pt);
             unsafe {
-                *e = match to {
+                *e = self.right.offer(match to {
                     None => DROPEFFECT_NONE,
-                    Some(to) if super::is_bin(&to) => DROPEFFECT_MOVE,
+                    Some(to) if super::is_bin(&to) => if self.right.active() { DROPEFFECT_NONE } else { DROPEFFECT_MOVE },
                     Some(to) if copies(k, self.dragged.borrow().first(), &to) => DROPEFFECT_COPY,
                     Some(_) => DROPEFFECT_MOVE,
-                }
+                });
             };
         }
         fn notify_drop(&self, o: &Ref<'_, IDataObject>, pt: &POINTL, eff: DROPEFFECT) {
@@ -1138,6 +1167,7 @@ mod sh {
         fn DragEnter(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
             *self.dragged.borrow_mut() = o.ok().and_then(hdrop_paths).unwrap_or_default();
             unsafe {
+                self.right.begin(k, *e, || o.ok().is_ok_and(|data| has_format(data, RIGHT_DRAG)));
                 self.offer(k, pt, e);
                 if let (Some(h), Ok(obj)) = (&self.helper, o.ok()) {
                     let p = POINT { x: pt.x, y: pt.y };
@@ -1147,6 +1177,7 @@ mod sh {
             Ok(())
         }
         fn DragOver(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
+            self.right.observe(k);
             unsafe {
                 self.offer(k, pt, e);
                 if let Some(h) = &self.helper { let p = POINT { x: pt.x, y: pt.y }; let _ = h.DragOver(&p, *e); }
@@ -1154,6 +1185,8 @@ mod sh {
             Ok(())
         }
         fn DragLeave(&self) -> Result<()> {
+            self.right.take();
+            self.dragged.take();
             self.unlight();
             if let Some(h) = &self.helper { unsafe { let _ = h.DragLeave(); } }
             Ok(())
@@ -1161,6 +1194,16 @@ mod sh {
         fn Drop(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
             let to = self.target(pt);
             self.unlight();
+            self.right.observe(k);
+            if let Some(allowed) = self.right.take() {
+                unsafe { *e = DROPEFFECT_NONE };
+                if let Some(helper) = &self.helper { unsafe { let _ = helper.Show(false); } }
+                let paths = self.dragged.take();
+                let effect = right_drag::finish(self.main, pt, allowed, paths, to);
+                self.notify_drop(&o, pt, effect);
+                unsafe { *e = effect };
+                return Ok(());
+            }
             if super::desk::dragging() {
                 // desktop icons dropped back on the desktop: a move of the icons, not of the files (the dragger finishes it)
                 super::desk::dropped_here((pt.x, pt.y));
@@ -1207,14 +1250,14 @@ mod sh {
 
     pub fn register_drop(list: *mut c_void, main: isize) -> Result<()> {
         let helper = unsafe { CoCreateInstance::<_, IDropTargetHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() };
-        let t: IDropTarget = DropT { main, own: list as isize, dragged: Default::default(), lit: std::cell::Cell::new(-1), helper }.into();
+        let t: IDropTarget = DropT { main, own: list as isize, dragged: Default::default(), lit: std::cell::Cell::new(-1), helper, right: Default::default() }.into();
         unsafe { RegisterDragDrop(HWND(list), &t) }
     }
 
     /// Files dropped onto a tab go into that tab's folder; held over another tab for a moment, that tab opens, so they
     /// can be dropped into its list (or a second window's) instead.
     #[implement(IDropTarget)]
-    struct TabDrop { main: isize, chrome: isize, first: std::cell::RefCell<Option<PathBuf>> }
+    struct TabDrop { main: isize, chrome: isize, first: RefCell<Option<PathBuf>>, right: right_drag::Gesture }
 
     thread_local! { static OVER: std::cell::Cell<Option<(usize, std::time::Instant)>> = const { std::cell::Cell::new(None) }; }
 
@@ -1231,7 +1274,7 @@ mod sh {
         }
 
         fn over(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL) -> DROPEFFECT {
-            let Some((i, _)) = self.target(pt) else {
+            let Some((i, dir)) = self.target(pt) else {
                 OVER.set(None);
                 return DROPEFFECT_NONE;
             };
@@ -1246,23 +1289,35 @@ mod sh {
                 }
                 _ => OVER.set(Some((i, std::time::Instant::now()))),
             }
-            if copies(k, self.first.borrow().as_ref(), &self.target(pt).map(|t| t.1).unwrap_or_default()) { DROPEFFECT_COPY } else { DROPEFFECT_MOVE }
+            self.right.offer(if copies(k, self.first.borrow().as_ref(), &dir) { DROPEFFECT_COPY } else { DROPEFFECT_MOVE })
         }
     }
 
     impl IDropTarget_Impl for TabDrop_Impl {
         fn DragEnter(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
             *self.first.borrow_mut() = o.ok().ok().and_then(|o| hdrop_paths(o).ok()).and_then(|v| v.into_iter().next());
+            self.right.begin(k, unsafe { *e }, || o.ok().is_ok_and(|data| has_format(data, RIGHT_DRAG)));
+            unsafe { *e = self.over(k, pt); }
+            Ok(())
+        }
+        fn DragOver(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
+            self.right.observe(k);
             unsafe { *e = self.over(k, pt) };
             Ok(())
         }
-        fn DragOver(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> { unsafe { *e = self.over(k, pt) }; Ok(()) }
-        fn DragLeave(&self) -> Result<()> { OVER.set(None); Ok(()) }
+        fn DragLeave(&self) -> Result<()> { self.right.take(); self.first.take(); OVER.set(None); Ok(()) }
         fn Drop(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
             OVER.set(None);
             unsafe { *e = DROPEFFECT_NONE };
+            self.right.observe(k);
+            let right = self.right.take();
             let Some((_, to)) = self.target(pt) else { return Ok(()) };
             let paths = hdrop_paths(o.ok()?)?;
+            if let Some(allowed) = right {
+                let effect = right_drag::finish(self.main, pt, allowed, paths, Some(to));
+                unsafe { *e = effect };
+                return Ok(());
+            }
             // like the list: same drive moves, other drive copies, Ctrl forces copy; a folder never goes into itself
             let copy = copies(k, paths.first(), &to);
             let paths: Vec<PathBuf> = to_do(paths, &to, copy).into_iter().filter(|p| !to.starts_with(p)).collect();
@@ -1275,13 +1330,52 @@ mod sh {
     }
 
     pub fn register_tab_drop(chrome: *mut c_void, main: isize) -> Result<()> {
-        let t: IDropTarget = TabDrop { main, chrome: chrome as isize, first: Default::default() }.into();
+        let t: IDropTarget = TabDrop { main, chrome: chrome as isize, first: Default::default(), right: Default::default() }.into();
         unsafe { RegisterDragDrop(HWND(chrome), &t) }
     }
 
     #[cfg(test)]
     mod drop_tests {
         use std::path::PathBuf;
+
+        #[test]
+        #[ignore = "uses a private Windows desktop and real shell file operations"]
+        fn right_drag_popup() {
+            crate::right_drag::tests::exercise_popup(|h, path, leave, round| unsafe {
+                use super::*;
+                use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON};
+                let allowed = DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK;
+                let target: IDropTarget = DropT {
+                    main: h as isize, own: h as isize, dragged: Default::default(), lit: std::cell::Cell::new(-1),
+                    helper: None, right: Default::default(),
+                }.into();
+                let data: IDataObject = ui(HWND(h), &[path]).unwrap();
+                let pt = POINTL { x: 60, y: 60 };
+                let mut effect = allowed;
+                // An external right drag may first report its button during
+                // DragOver. A WinRust drag must survive even a missing button.
+                let clear = MODIFIERKEYS_FLAGS(0);
+                assert!(!has_format(&data, RIGHT_DRAG));
+                let (enter, over) = match round % 4 {
+                    0 => (MK_RBUTTON, clear),
+                    1 => (clear, MK_RBUTTON),
+                    _ => {
+                        set_dword(&data, RIGHT_DRAG, 1).unwrap();
+                        (if round % 4 == 2 { clear } else { MK_LBUTTON }, clear)
+                    }
+                };
+                target.DragEnter(&data, enter, pt, &mut effect).unwrap();
+                effect = allowed;
+                target.DragOver(over, pt, &mut effect).unwrap();
+                if leave {
+                    target.DragLeave().unwrap();
+                    return DROPEFFECT_NONE;
+                }
+                effect = allowed;
+                target.Drop(&data, MODIFIERKEYS_FLAGS(0), pt, &mut effect).unwrap();
+                effect
+            });
+        }
 
         #[test]
         fn a_drop_that_changes_nothing_is_skipped() {
@@ -1799,12 +1893,7 @@ mod desk {
         } else if ST.with_borrow(|st| st.rows.get(row as usize).is_some_and(|r| r.name == BIN)) {
             let _ = sh::show(h, &[BIN.into()], &[], Some(at), false);
         } else {
-            if put(list, LVM_GETITEMSTATE, row as usize, LVIS_SELECTED as isize) == 0 {
-                let mut item = LVITEMW { stateMask: LVIS_SELECTED | LVIS_FOCUSED, ..Default::default() };
-                put(list, LVM_SETITEMSTATE, usize::MAX, &item as *const _ as isize);
-                item.state = LVIS_SELECTED | LVIS_FOCUSED;
-                put(list, LVM_SETITEMSTATE, row as usize, &item as *const _ as isize);
-            }
+            super::listing::select_for_menu(list, row as i32);
             let (_, dir, paths) = selected();
             if !paths.is_empty() { item_menu(h, &dir, &paths, Some(at)); }
         }
@@ -2155,7 +2244,12 @@ fn focus_is_text_input(root: HWND) -> bool {
 }
 
 fn main() {
-    if env::args().nth(1).as_deref() == Some("--settings") {
+    let first = env::args_os().nth(1);
+    if first.as_deref() == Some(std::ffi::OsStr::new(right_drag::SYMLINKS)) {
+        std::process::exit(right_drag::symlinks(env::args_os().skip(2).map(PathBuf::from))
+            .err().map_or(0, |e| e.raw_os_error().unwrap_or(87)));
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--settings")) {
         return winrust_common::settings::open_and_wait(&env::args().nth(2).unwrap_or_default());
     }
     let bin = bin_wanted();
@@ -2178,7 +2272,7 @@ fn main() {
         }
         return;
     }
-    let desktop = env::args().nth(1).as_deref() == Some("--desktop");
+    let desktop = first.as_deref() == Some(std::ffi::OsStr::new("--desktop"));
     let _desktop_guard = if desktop {
         match claim_desktop_instance() {
             Some(g) => Some(g),
