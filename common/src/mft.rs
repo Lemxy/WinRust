@@ -1,5 +1,5 @@
 // NTFS MFT reader shared by rs-du (console) and wiztree (GUI).
-use std::{collections::HashMap, mem::size_of, ptr};
+use std::{collections::HashMap, mem::size_of, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, ptr};
 use crate::{mft_runs, t, tf};
 use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*, System::{IO::DeviceIoControl, Ioctl::*}};
 
@@ -8,9 +8,16 @@ pub const ROOT: u32 = 5;
 
 pub struct Rec { pub parent: u32, pub name: String, pub dir: bool, pub alloc: u64, pub logical: u64 }
 
+#[inline]
 pub fn rd(b: &[u8], o: usize, n: usize) -> Option<u64> {
     let s = b.get(o..o.checked_add(n)?)?;
-    Some(s.iter().rev().fold(0u64, |a, &x| (a << 8) | x as u64))
+    Some(match n {
+        1 => s[0] as u64,
+        2 => u16::from_le_bytes(s.try_into().ok()?) as u64,
+        4 => u32::from_le_bytes(s.try_into().ok()?) as u64,
+        8 => u64::from_le_bytes(s.try_into().ok()?),
+        _ => s.iter().rev().fold(0u64, |a, &x| (a << 8) | x as u64),
+    })
 }
 
 /// Checks the "FILE" magic and undoes the update-sequence fixups. None for garbage or torn records.
@@ -42,39 +49,74 @@ pub fn data_runs(b: &[u8]) -> Option<Vec<(u64, u64)>> {
     mft_runs::decode(b.get(p..).unwrap_or_default())
 }
 
-/// Parses one raw MFT record into (base record ref, what it holds). Extension records (base != 0) carry attributes
+/// Borrow the UTF-16LE name until the input buffer is reused. Disk can append it
+/// straight to a shared string, while rs-du still consumes owned records.
+pub struct BorrowedRec<'a> {
+    pub parent: u32,
+    pub dir: bool,
+    pub alloc: u64,
+    pub logical: u64,
+    name: &'a [u8],
+}
+
+impl BorrowedRec<'_> {
+    pub fn append_name(&self, out: &mut String) {
+        let units = self.name.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes);
+        // ASCII takes one byte per character without a temporary UTF-16 allocation.
+        if units.clone().all(|u| u < 128) {
+            out.extend(units.map(|u| u as u8 as char));
+        } else {
+            out.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        }
+    }
+
+    fn owned(self) -> Rec {
+        let mut name = String::with_capacity(self.name.len() / 2);
+        self.append_name(&mut name);
+        Rec { parent: self.parent, dir: self.dir, alloc: self.alloc, logical: self.logical, name }
+    }
+}
+
+/// Parses one MFT record into (base record ref, what it holds). Extension records (base != 0) carry attributes
 /// that did not fit in their base record (often $FILE_NAME or more $DATA); `merge` joins them. None for unused/garbage.
-pub fn parse(b: &mut [u8]) -> Option<(u64, Rec)> {
-    fixup(b)?;
+/// NTFS returns records with the update-sequence fixups already applied via FSCTL_GET_NTFS_FILE_RECORD.
+pub fn parse_fixed(b: &[u8]) -> Option<(u64, BorrowedRec<'_>)> {
+    if b.get(..4)? != b"FILE" { return None; }
     let flags = rd(b, 0x16, 2)?;
     let base = rd(b, 0x20, 8)? & MASK;
     if flags & 1 == 0 { return None; }
     let used = (rd(b, 0x18, 4)? as usize).min(b.len());
     let mut o = rd(b, 0x14, 2)? as usize;
-    let (mut name, mut parent, mut ns) = (None::<String>, 0u32, 2u64);
+    let (mut name, mut parent, mut ns) = (None::<&[u8]>, 0u32, 2u64);
     let (mut alloc, mut logical) = (0u64, 0u64);
     while o + 8 <= used {
         let ty = rd(b, o, 4)?;
         let len = rd(b, o + 4, 4)? as usize;
-        if ty == 0xFFFF_FFFF || len == 0 || o + len > used { break; }
+        if ty == 0xFFFF_FFFF || len == 0 || len > used - o { break; }
         let nonres = rd(b, o + 8, 1)? != 0;
         if ty == 0x30 && !nonres {
             let c = o + rd(b, o + 0x14, 2)? as usize;
             let n = rd(b, c + 0x41, 1)?;
             if name.is_none() || (ns == 2 && n != 2) { // prefer a non-DOS name
                 let nl = rd(b, c + 0x40, 1)? as usize;
-                let u16s: Vec<u16> = (0..nl).map(|i| rd(b, c + 0x42 + 2 * i, 2).unwrap_or(0) as u16).collect();
-                name = Some(String::from_utf16_lossy(&u16s));
+                let end = c + 0x42 + 2 * nl;
+                if end > o + len { return None; }
+                name = Some(b.get(c + 0x42..end)?);
                 parent = (rd(b, c, 8)? & MASK) as u32;
                 ns = n;
             }
         } else if ty == 0x80 {
-            if !nonres { logical += rd(b, o + 0x10, 4)?; }
-            else if rd(b, o + 0x10, 8)? == 0 { alloc += rd(b, o + 0x28, 8)?; logical += rd(b, o + 0x30, 8)?; }
+            if !nonres { logical = logical.checked_add(rd(b, o + 0x10, 4)?)?; }
+            else if rd(b, o + 0x10, 8)? == 0 { alloc = alloc.checked_add(rd(b, o + 0x28, 8)?)?; logical = logical.checked_add(rd(b, o + 0x30, 8)?)?; }
         }
         o += len;
     }
-    Some((base, Rec { parent, name: name.unwrap_or_default(), dir: flags & 2 != 0, alloc, logical }))
+    Some((base, BorrowedRec { parent, name: name.unwrap_or_default(), dir: flags & 2 != 0, alloc, logical }))
+}
+
+pub fn parse(b: &mut [u8]) -> Option<(u64, Rec)> {
+    fixup(b)?;
+    parse_fixed(b).map(|(base, r)| (base, r.owned()))
 }
 
 pub fn merge(recs: &mut HashMap<u32, Rec>, id: u32, r: Rec) {
@@ -90,28 +132,31 @@ pub fn merge(recs: &mut HashMap<u32, Rec>, id: u32, r: Rec) {
     }
 }
 
-/// Closes the volume handle however `scan` returns: every error path must release it.
-struct Volume(HANDLE);
-
-impl Drop for Volume {
-    fn drop(&mut self) { unsafe { CloseHandle(self.0) }; }
+/// Open an NTFS volume for raw scanning or cached record queries. The caller owns
+/// the handle. Any error, including a failed geometry query, closes it here.
+pub fn open_volume(drive: char, access: u32) -> Result<(OwnedHandle, NTFS_VOLUME_DATA_BUFFER), String> {
+    let path: Vec<u16> = format!("\\\\.\\{drive}:").encode_utf16().chain([0]).collect();
+    let h = unsafe { CreateFileW(path.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut()) };
+    if h == INVALID_HANDLE_VALUE { return Err(tf!("не удалось открыть том {0}: (нужны права администратора), код {1}", "cannot open volume {0}: (run as administrator), error {1}", ja: "ボリューム {0}: を開けません (管理者として実行してください)、エラー {1}", pt: "não foi possível abrir o volume {0}: (execute como administrador), erro {1}", zh: "无法打开卷 {0}:（请以管理员身份运行），错误 {1}", es: "no se puede abrir el volumen {0}: (ejecuta como administrador), error {1}", de: "Volume {0}: kann nicht geöffnet werden (als Administrator ausführen), Fehler {1}", tr: "{0} birimi açılamadı: (yönetici olarak aç), hata {1}", tw: "無法開啟磁碟區 {0}:（請以系統管理員身分執行），錯誤 {1}", drive, unsafe { GetLastError() })); }
+    // SAFETY: CreateFileW returned a fresh, valid handle.
+    let volume = unsafe { OwnedHandle::from_raw_handle(h) };
+    let mut vd: NTFS_VOLUME_DATA_BUFFER = unsafe { std::mem::zeroed() };
+    let mut n = 0u32;
+    let ok = unsafe { DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA, ptr::null(), 0, &mut vd as *mut _ as _, size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32, &mut n, ptr::null_mut()) };
+    if ok == 0 { return Err(tf!("{0}: не NTFS (код {1})", "{0}: is not NTFS (error {1})", ja: "{0}: は NTFS ではありません (エラー {1})", pt: "{0}: não é NTFS (erro {1})", zh: "{0}: 不是 NTFS（错误 {1}）", es: "{0}: no es NTFS (error {1})", de: "{0}: ist nicht NTFS (Fehler {1})", tr: "{0}: NTFS değil (hata {1})", tw: "{0}: 不是 NTFS（錯誤 {1}）", drive, unsafe { GetLastError() })); }
+    Ok((volume, vd))
 }
 
 pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
-    let path: Vec<u16> = format!("\\\\.\\{drive}:").encode_utf16().chain([0]).collect();
-    let h = unsafe { CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut()) };
-    if h == INVALID_HANDLE_VALUE { return Err(tf!("не удалось открыть том {0}: (нужны права администратора), код {1}", "cannot open volume {0}: (run as administrator), error {1}", ja: "ボリューム {0}: を開けません (管理者として実行してください)、エラー {1}", pt: "não foi possível abrir o volume {0}: (execute como administrador), erro {1}", zh: "无法打开卷 {0}:（请以管理员身份运行），错误 {1}", es: "no se puede abrir el volumen {0}: (ejecuta como administrador), error {1}", de: "Volume {0}: kann nicht geöffnet werden (als Administrator ausführen), Fehler {1}", tr: "{0} birimi açılamadı: (yönetici olarak aç), hata {1}", tw: "無法開啟磁碟區 {0}:（請以系統管理員身分執行），錯誤 {1}", drive, unsafe { GetLastError() })); }
-    let h = Volume(h);
-    let mut vd: NTFS_VOLUME_DATA_BUFFER = unsafe { std::mem::zeroed() };
+    let (volume, vd) = open_volume(drive, GENERIC_READ)?;
+    let h = volume.as_raw_handle();
     let mut n = 0u32;
-    let ok = unsafe { DeviceIoControl(h.0, FSCTL_GET_NTFS_VOLUME_DATA, ptr::null(), 0, &mut vd as *mut _ as _, size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32, &mut n, ptr::null_mut()) };
-    if ok == 0 { return Err(tf!("{0}: не NTFS (код {1})", "{0}: is not NTFS (error {1})", ja: "{0}: は NTFS ではありません (エラー {1})", pt: "{0}: não é NTFS (erro {1})", zh: "{0}: 不是 NTFS（错误 {1}）", es: "{0}: no es NTFS (error {1})", de: "{0}: ist nicht NTFS (Fehler {1})", tr: "{0}: NTFS değil (hata {1})", tw: "{0}: 不是 NTFS（錯誤 {1}）", drive, unsafe { GetLastError() })); }
     let (rs, cl) = (vd.BytesPerFileRecordSegment as usize, vd.BytesPerCluster as u64);
     if rs == 0 { return Err(t!("размер записи MFT равен нулю", "the MFT record size is zero").to_string()); }
     // Record 0 is $MFT itself: its data runs say where the whole table lives, then we read it in big chunks.
     let mut out = vec![0u8; 12 + rs];
     let inp = NTFS_FILE_RECORD_INPUT_BUFFER { FileReferenceNumber: 0 };
-    let ok = unsafe { DeviceIoControl(h.0, FSCTL_GET_NTFS_FILE_RECORD, &inp as *const _ as _, size_of::<NTFS_FILE_RECORD_INPUT_BUFFER>() as u32, out.as_mut_ptr() as _, out.len() as u32, &mut n, ptr::null_mut()) };
+    let ok = unsafe { DeviceIoControl(h, FSCTL_GET_NTFS_FILE_RECORD, &inp as *const _ as _, size_of::<NTFS_FILE_RECORD_INPUT_BUFFER>() as u32, out.as_mut_ptr() as _, out.len() as u32, &mut n, ptr::null_mut()) };
     if ok == 0 { return Err(tf!("не удалось прочитать запись $MFT, код {0}", "cannot read the $MFT record, error {0}", ja: "$MFT レコードを読めません、エラー {0}", pt: "não foi possível ler o registro $MFT, erro {0}", zh: "无法读取 $MFT 记录，错误 {0}", es: "no se puede leer el registro de $MFT, error {0}", de: "Der $MFT-Eintrag kann nicht gelesen werden, Fehler {0}", tr: "$MFT kaydı okunamadı, hata {0}", tw: "無法讀取 $MFT 記錄，錯誤 {0}", unsafe { GetLastError() })); }
     let rec0 = out[12..12 + rs].to_vec();
     // the ioctl already hands back a record with the fixups undone (raw reads below do not)
@@ -128,7 +173,7 @@ pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
         while len > 0 {
             let want = len.min(buf.len() as u64) as usize;
             let mut got = 0u32;
-            let ok = unsafe { SetFilePointerEx(h.0, pos, ptr::null_mut(), FILE_BEGIN) != 0 && ReadFile(h.0, buf.as_mut_ptr() as _, want as u32, &mut got, ptr::null_mut()) != 0 };
+            let ok = unsafe { SetFilePointerEx(h, pos, ptr::null_mut(), FILE_BEGIN) != 0 && ReadFile(h, buf.as_mut_ptr() as _, want as u32, &mut got, ptr::null_mut()) != 0 };
             if !ok || got as usize != want { return Err(tf!("не удалось прочитать MFT на байте {0}, код {1}", "reading the MFT failed at byte {0}, error {1}", ja: "バイト {0} で MFT を読めません、エラー {1}", pt: "falha ao ler a MFT no byte {0}, erro {1}", zh: "读取 MFT 在字节 {0} 处失败，错误 {1}", es: "falló la lectura de la MFT en el byte {0}, error {1}", de: "Lesen der MFT bei Byte {0} fehlgeschlagen, Fehler {1}", tr: "MFT okuması {0} bayt konumunda başarısız, hata {1}", tw: "讀取 MFT 時在位元組 {0} 處失敗，錯誤 {1}", pos, unsafe { GetLastError() })); }
             for c in buf[..want].chunks_exact_mut(rs) {
                 seen += 1;
@@ -179,4 +224,17 @@ pub fn totals(recs: &HashMap<u32, Rec>, logical: bool) -> HashMap<u32, u64> {
         }
     }
     tot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_preserves_unicode_and_replaces_unpaired_surrogates() {
+        let mut text = String::from("abc");
+        let r = BorrowedRec { parent: ROOT, dir: false, alloc: 0, logical: 0, name: &[0x34, 0x6c, 0x3d, 0xd8, 0, 0xde, 0, 0xdc] };
+        r.append_name(&mut text);
+        assert_eq!(text, "abc水😀\u{fffd}");
+    }
 }
