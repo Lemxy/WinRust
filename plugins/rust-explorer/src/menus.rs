@@ -94,9 +94,79 @@ pub(super) fn term_label() -> &'static str { t!("Открыть в Термин�
 
 pub(super) fn code_label() -> &'static str { t!("Открыть в VS Code", "Open in VS Code", ja: "VS Code で開く", pt: "Abrir no VS Code", zh: "在 VS Code 中打开", es: "Abrir en VS Code", de: "In VS Code öffnen", fr: "Ouvrir dans VS Code", tr: "VS Code'da aç", tw: "在 VS Code 中開啟") }
 
-pub(super) fn open_term(dir: &Path) {
+pub(super) const WM_TERM_MISS: u32 = WM_APP + 41;
+
+fn terminal_char(msg: &MSG) -> bool {
+    msg.message == WM_CHAR && msg.wParam == b'`' as usize && !msg.hwnd.is_null()
+}
+
+fn terminal_target(msg: &MSG, list: HWND, root: HWND, desktop: bool) -> bool {
+    msg.hwnd == list || desktop && msg.hwnd == root
+}
+
+/// WM_CHAR already accounts for Shift, AltGr and dead keys. Leave edit controls alone.
+#[inline]
+pub(super) fn terminal_key(msg: &MSG, desktop: bool) -> bool {
+    if !terminal_char(msg) { return false; }
+    let list = ST.with_borrow(|s| s.list);
+    if list.is_null() { return false; }
+    unsafe {
+        let root = GetAncestor(list, GA_ROOT);
+        if !terminal_target(msg, list, root, desktop) || IsWindowEnabled(root) == 0
+            || IsWindowEnabled(list) == 0 || [VK_LWIN, VK_RWIN].into_iter().any(|k| GetKeyState(k as i32) < 0)
+        {
+            return false;
+        }
+    }
+    // The desktop's current directory is the user's known folder, including OneDrive redirection.
+    let dir = cur_dir();
+    if !dir.is_absolute() || this_pc(&dir) || sh::is_portable(&dir) { return false; }
+    // Bit 30 means the key was already down. Consume repeats without opening more windows.
+    msg.lParam & (1 << 30) != 0 || queue_terminal((dir, msg.hwnd as isize, msg.lParam))
+}
+
+type TerminalJob = (PathBuf, isize, LPARAM);
+
+fn queue_terminal(job: TerminalJob) -> bool {
+    dispatch_terminal(job, |(path, target, flags)| {
+        // A virtual ZIP path cannot be a real directory.
+        if !path.is_dir() || !try_open_term(&path) {
+            unsafe { PostMessageW(target as HWND, WM_TERM_MISS, b'`' as usize, flags) };
+        }
+    })
+}
+
+// A stalled UNC probe must not hold up local tabs. Keep one pending press per worker.
+// Mapped drives and junctions still use the local worker: resolving them here could block the UI.
+fn dispatch_terminal(job: TerminalJob, run: impl Fn(TerminalJob) + Send + 'static) -> bool {
+    use std::path::{Component, Prefix};
+    use std::sync::mpsc::{self, SyncSender, TrySendError};
+    thread_local!(static WORKERS: RefCell<[Option<SyncSender<TerminalJob>>; 2]> = const { RefCell::new([None, None]) });
+    let unc = matches!(job.0.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)));
+    WORKERS.with_borrow_mut(|workers| {
+        let slot = &mut workers[usize::from(unc)];
+        let job = match slot.as_ref() {
+            Some(tx) => match tx.try_send(job) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(_)) => return false,
+                Err(TrySendError::Disconnected(job)) => job,
+            },
+            None => job,
+        };
+        let (tx, rx) = mpsc::sync_channel::<TerminalJob>(1);
+        let name = if unc { "terminal-unc" } else { "terminal-local" };
+        if std::thread::Builder::new().name(name.into()).spawn(move || rx.into_iter().for_each(run)).is_err() { return false; }
+        let sent = tx.try_send(job).is_ok();
+        *slot = Some(tx);
+        sent
+    })
+}
+
+pub(super) fn open_term(dir: &Path) { try_open_term(dir); }
+
+fn try_open_term(dir: &Path) -> bool {
     // "-d ." and not the path: wt reads a ";" in it as the next command
-    if let Some(exe) = wt() { let _ = std::process::Command::new(exe).args(["-d", "."]).current_dir(dir).spawn(); }
+    wt().is_some_and(|exe| std::process::Command::new(exe).args(["-d", "."]).current_dir(dir).spawn().is_ok())
 }
 
 pub(super) fn open_code(what: &Path) {
@@ -287,5 +357,56 @@ pub(super) fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, at: POINT) {
             if picked == MENU_PIN as i32 { edit_pin(h, &path, pins::Action::Unpin); }
         },
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translated_backtick_targets_only_folders_and_the_desktop() {
+        let list = std::ptr::dangling_mut();
+        let root = std::ptr::without_provenance_mut(2);
+        let mut m = MSG { hwnd: list, message: WM_CHAR, wParam: b'`' as usize, ..Default::default() };
+        assert!(terminal_char(&m));
+        assert!(terminal_target(&m, list, root, false));
+        assert!(terminal_target(&m, list, root, true));
+        m.hwnd = root;
+        assert!(!terminal_target(&m, list, root, false));
+        assert!(terminal_target(&m, list, root, true));
+        m.hwnd = std::ptr::without_provenance_mut(3); // rename or address edit
+        assert!(!terminal_target(&m, list, root, true));
+        m.hwnd = list;
+        for kind in [WM_KEYDOWN, WM_SYSCHAR, WM_DEADCHAR] {
+            m.message = kind;
+            assert!(!terminal_char(&m));
+        }
+        m.message = WM_CHAR;
+        for c in b"~'a" {
+            m.wParam = *c as usize;
+            assert!(!terminal_char(&m));
+        }
+    }
+
+    #[test]
+    fn a_blocked_share_leaves_local_terminal_requests_available() {
+        use std::{sync::mpsc::channel, time::Duration};
+        let (started, busy) = channel();
+        let (release, wait) = channel::<()>();
+        let (done, local) = channel();
+        let timeout = Duration::from_secs(3);
+        let job = |p: &str| (PathBuf::from(p), 0, 0);
+        assert!(dispatch_terminal(job(r"\\host\share"), move |_| {
+            let _ = started.send(());
+            let _ = wait.recv();
+        }));
+        busy.recv_timeout(timeout).unwrap();
+        assert!(dispatch_terminal(job(r"\\?\UNC\host\share\dir"), |_| {}));
+        assert!(!dispatch_terminal(job(r"\\host\share\other"), |_| {}));
+        assert!(dispatch_terminal(job(r"C:\local"), move |_| { let _ = done.send(()); }));
+        let result = local.recv_timeout(timeout);
+        drop(release);
+        result.unwrap();
     }
 }

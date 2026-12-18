@@ -2258,6 +2258,12 @@ fn main() {
                 if msg.lParam & (1 << 30) == 0 { tab_close(browser); } // only the first key-down, never auto-repeat
                 continue;
             }
+            if msg.message == WM_TERM_MISS {
+                // The worker could not start Terminal. Give the original control its normal character.
+                msg.message = WM_CHAR;
+            } else if terminal_key(&msg, desktop) {
+                continue;
+            }
             // Ctrl+wheel over the icons: bigger or smaller, as in Explorer (the list itself would only scroll)
             if msg.message == WM_MOUSEWHEEL && msg.wParam & 0x0008 != 0 && msg.hwnd == ST.with_borrow(|st| st.list) { // 8 = MK_CONTROL
                 zoom(GetAncestor(msg.hwnd, GA_ROOT), (msg.wParam >> 16) as u16 as i16 as i32);
