@@ -69,7 +69,6 @@ pub(super) unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Access
     }
     center_open_with_once(ev, w);
     if ev == 0x8001 || (ev == 0x8003 && IsWindowVisible(w) == 0) {
-        if ev == 0x8001 { dnd::note_window(w, false); }
         sw_remove_window(w); // EVENT_OBJECT_DESTROY / HIDE (including apps that close to the tray)
     }
     let bar = BAR.load(Relaxed) as HWND;
@@ -88,7 +87,6 @@ pub(super) unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Access
                 touchpad::foreground(w); // Explorer's own switcher during a three-finger swipe that opened ours
             }
             if pid == windows_sys::Win32::System::Threading::GetCurrentProcessId() { return; }
-            dnd::note_window(w, true);
             island::wake(); // back on top of the newly active app at once
             shelf::update(); // the dot under the app in front
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
