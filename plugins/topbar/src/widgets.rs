@@ -155,16 +155,53 @@ unsafe fn paint_meter(dc: HDC, left: i32, mid: i32, w: i32) {
     }
 }
 
+/// (idle, total) processor time so far.
+fn cpu_times() -> (u64, u64) {
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    let mut t: [FILETIME; 3] = unsafe { zeroed() };
+    let [idle, kernel, user] = &mut t;
+    unsafe { GetSystemTimes(idle, kernel, user) };
+    let n = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    (n(&t[0]), n(&t[1]) + n(&t[2])) // kernel time includes the idle time
+}
+
+/// Percent of the physical memory in use.
+fn mem_load() -> u32 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    unsafe { GlobalMemoryStatusEx(&mut m) };
+    m.dwMemoryLoad
+}
+
+/// The island's line, "CPU 12%  RAM 40%  ↓2K ↑15K", read at most once a second. It keeps its own last readings: the
+/// bar's pills keep theirs, and two readers of one pair would each measure only part of the interval.
+pub(crate) fn island_stats() -> String {
+    type Last = (std::time::Instant, (u64, u64), u64, u64, String);
+    static LAST: Mutex<Option<Last>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    let now = std::time::Instant::now();
+    if let Some(l) = last.as_ref().filter(|l| now.duration_since(l.0).as_millis() < 1000) {
+        return l.4.clone();
+    }
+    let (cpu, (rx, tx), mem) = (cpu_times(), net_octets(), mem_load());
+    let text = match last.as_ref() {
+        Some((t, c0, r0, t0, _)) => {
+            let secs = now.duration_since(*t).as_secs_f64().max(0.001);
+            let per_s = |b: u64, a: u64| (b.saturating_sub(a) as f64 / secs) as u64;
+            format!("CPU {}%   RAM {mem}%   ↓{} ↑{}", busy(*c0, cpu), rate(per_s(rx, *r0)), rate(per_s(tx, *t0)))
+        }
+        None => format!("CPU –   RAM {mem}%   ↓– ↑–"), // a rate needs two readings
+    };
+    *last = Some((now, cpu, rx, tx, text.clone()));
+    text
+}
+
 fn own() -> (Vec<String>, bool) {
     let mut changed = false;
-    use windows_sys::Win32::System::{SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX}, Threading::GetSystemTimes};
     let mut v = Vec::new();
     if crate::opt(Opt::CpuWidget) != 0 {
-        let mut t: [FILETIME; 3] = unsafe { zeroed() };
-        let [idle, kernel, user] = &mut t;
-        unsafe { GetSystemTimes(idle, kernel, user) };
-        let n = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
-        let now = (n(&t[0]), n(&t[1]) + n(&t[2])); // kernel time includes the idle time
+        let now = cpu_times();
         let was = std::mem::replace(&mut *TIMES.lock().unwrap(), now);
         let pct = busy(was, now) as u8;
         if crate::opt(Opt::CpuWidget) == 2 {
@@ -174,10 +211,7 @@ fn own() -> (Vec<String>, bool) {
         }
     }
     if crate::opt(Opt::MemWidget) != 0 {
-        let mut m: MEMORYSTATUSEX = unsafe { zeroed() };
-        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        unsafe { GlobalMemoryStatusEx(&mut m) };
-        v.push(format!("RAM {}%", m.dwMemoryLoad));
+        v.push(format!("RAM {}%", mem_load()));
     }
     if crate::opt(Opt::GpuWidget) != 0 {
         v.push(format!("GPU {}%", gpu_load()));
