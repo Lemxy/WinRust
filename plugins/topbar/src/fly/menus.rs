@@ -169,7 +169,7 @@ pub fn context_menu(x: i32) {
     let glass = if crate::mac() { std::env::current_exe().ok().map(|p| p.with_file_name("oxid-settings.exe")).filter(|p| p.exists()) } else { None };
     let op = i18n::style::bar_opacity();
     if !crate::mac() {
-        // one click steps the bar through 100 / 85 / 70 / 55 / 40 %, no need to open the settings (the glass has its own)
+        // one click steps the bar through 100 / 85 / 70 / 55 / 40 / 0 %, no need to open the settings (the glass has its own)
         items.insert(items.len() - 1, MItem::new(tf!("Прозрачность панели: {} % (сменить)", "Bar opacity: {} % (next)", ja: "バーの不透明度: {} % (次へ)", pt: "Opacidade da barra: {} % (próxima)", zh: "任务栏不透明度：{} %（切换）", op)));
         ids.insert(ids.len() - 1, 6);
     }
@@ -185,7 +185,7 @@ pub fn context_menu(x: i32) {
         let i = ids.get(i).copied().unwrap_or(usize::MAX);
         match i {
             6 => {
-                let steps = [100u8, 85, 70, 55, 40];
+                let steps = [100u8, 85, 70, 55, 40, 0];
                 let next = steps.iter().position(|&v| v == op).map_or(0, |k| (k + 1) % steps.len());
                 i18n::style::set_bar_opacity(steps[next]);
                 crate::settings::relook(false);
