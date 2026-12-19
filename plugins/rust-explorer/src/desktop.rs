@@ -179,8 +179,23 @@ pub(super) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     let disk = env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"winrust-disk\wiztree.exe")).filter(|p| p.is_file());
     let paste_lbl = t!("Вставить", "Paste", ja: "貼り付け", pt: "Colar", zh: "粘贴", es: "Pegar", de: "Einfügen", fr: "Coller", tr: "Yapıştır", tw: "貼上");
     let new = CreatePopupMenu();
-    menu::item(new, 1, "\u{E8F4}", t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"), false);
-    menu::item(new, 2, "\u{E8A5}", t!("Новый текстовый файл", "New text file", ja: "新しいテキスト ドキュメント", pt: "Novo arquivo de texto", zh: "新建文本文件", es: "Nuevo archivo de texto", de: "Neue Textdatei", fr: "Nouveau fichier texte", tr: "Yeni metin dosyası", tw: "新增文字檔"), false);
+    // IDs high above the other menu items (layouts use 1000+) so the two ranges never overlap.
+    const NEW_ID: i32 = 5000; // New folder, the registry's ShellNew types and the text file fallback
+    const NEW_TYPE_ID: i32 = 4999; // "New file type…" at the bottom of the New submenu
+    let new_kinds = newfile::kinds();
+    let mut new_icons = Vec::new();
+    for (i, k) in new_kinds.iter().enumerate() {
+        let bmp = newfile::icon_bitmap(k);
+        let id = NEW_ID as usize + i;
+        if bmp.is_null() {
+            menu::item(new, id, if k.is_folder() { "\u{E8F4}" } else { "\u{E8A5}" }, &k.label, false);
+        } else {
+            menu::item_icon(new, id, &k.label, bmp);
+            new_icons.push(bmp);
+        }
+    }
+    menu::sep(new);
+    menu::item(new, NEW_TYPE_ID as usize, "\u{E710}", t!("Добавить тип файла…", "Add new file type…", ja: "ファイルの種類を追加…", pt: "Adicionar tipo de arquivo…", zh: "新建文件类型…", es: "Agregar tipo de archivo…", de: "Dateityp hinzufügen…", fr: "Ajouter un type de fichier…", tr: "Dosya türü ekle…", tw: "新增檔案類型…"), false);
     menu::submenu(m, "\u{E710}", t!("Создать", "New", ja: "新規作成", pt: "Novo", zh: "新建", es: "Nuevo", de: "Neu", fr: "Nouveau", tr: "Yeni", tw: "新增"), new);
     if sh::can_paste() { menu::item(m, 3, "\u{E77F}", paste_lbl, false); } else { menu::item_off(m, 3, "\u{E77F}", paste_lbl); }
     if console_dir(&cur_dir()) {
@@ -250,8 +265,19 @@ pub(super) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::item(m, 36, "\u{E771}", t!("Персонализация", "Personalize", ja: "個人用設定", pt: "Personalizar", zh: "个性化", es: "Personalizar", de: "Anpassen", fr: "Personnaliser", tr: "Kişiselleştir", tw: "個人化"), false);
     }
     let id = menu::track_at(h, m, at);
+    for b in new_icons { windows_sys::Win32::Graphics::Gdi::DeleteObject(b as _); }
     let dir = cur_dir();
     match id {
+        id if id == NEW_TYPE_ID => {
+            newfile::add_type_dialog(h);
+            return;
+        }
+        id if id >= NEW_ID && ((id - NEW_ID) as usize) < new_kinds.len() => {
+            let made = newfile::create_kind(&dir, &new_kinds[(id - NEW_ID) as usize]);
+            reload(h);
+            rename_new(made);
+            return;
+        }
         90 | 91 | 1000.. if desk() => return layouts_menu.run(h, id),
         7 => return set_icons_hidden(!icons_hidden()), // the list is still filled: no reload (#267)
         44 => return flip_marker(&desktop_menu_theme()),
@@ -277,13 +303,6 @@ pub(super) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         6 => { // wiztree takes the drive letter and asks for admin rights itself
             let drive: String = dir.to_string_lossy().chars().take(2).collect();
             if let Some(exe) = disk { let _ = std::process::Command::new(exe).arg(drive).spawn(); }
-        }
-        1 | 2 => {
-            let made = if id == 1 { new_entry(&dir, t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"), true) }
-                else { new_entry(&dir, t!("Новый текстовый документ.txt", "New text document.txt", ja: "新しいテキスト ドキュメント.txt", pt: "Novo documento de texto.txt", zh: "新建文本文档.txt", es: "Nuevo documento de texto.txt", de: "Neues Textdokument.txt", fr: "Nouveau document texte.txt", tr: "Yeni metin belgesi.txt", tw: "新增文字文件.txt"), false) };
-            reload(h);
-            rename_new(made);
-            return;
         }
         3 => paste(h, &dir),
         5 => properties(&dir),
