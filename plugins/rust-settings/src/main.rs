@@ -4,18 +4,22 @@
 // device, volume, mute, volume per app), Power & storage (battery, power plan, drives, disk cleanup), Network (adapters, Wi-Fi on every adapter:
 // radio, connect with a password or 802.1X user name/password, hidden networks, disconnect/forget on right click; mobile hotspot; VPN; proxy), Bluetooth (radio,
 // airplane mode, paired and nearby devices), Apps (installed programs, uninstall), Windows Update (check, install), Personalization, Right-click menu, About.
-// `page` is a name or an ms-settings: address; anything unknown opens the first page. Esc closes, Up/Down change the page.
+// Without `page` (or with a bare ms-settings:, Win+I) it opens the home grid of pages. `page` is a name or an ms-settings: address;
+// anything unknown opens the first page. Esc goes back to the grid and closes from it, Up/Down change the page.
 // A new resolution or refresh rate is temporary until confirmed: Enter keeps it, Esc or 15 s without a key goes back.
 // Safety: only documented Win32/WinRT calls (the one undocumented piece is the default-device switch of the sound panel, see audio.rs);
 // written are the HKCU values in `pages()`, the proxy values, the display mode and layout, the audio volume/mute/default device,
 // Wi-Fi profiles through the WLAN API (a password typed here goes only into the profile Windows stores), the night-light setting;
-// started: a program's own uninstaller after a second click, and this exe again for the night-light filter. No shell, no strings run as commands.
+// started: a program's own uninstaller after a second click, this exe again for the night-light filter, and on the Security page
+// Defender's MpCmdRun.exe and wevtutil.exe with fixed arguments (plus the folder picked for a scan). No shell, no strings run as commands.
 // Display: resolution, refresh rate, scale (undocumented DisplayConfig type -4, the one Windows' Settings uses), orientation, HDR.
 // Several displays: pick the display the rows act on, extend/duplicate/one screen only (confirmed like a resolution), make main.
 // shortcut: night light is a colour filter of our own (a gamma ramp kept by a helper process), not Windows' schedule-driven one (an undocumented per-build blob).
 #[macro_use]
 extern crate winrust_common;
+mod glyphs;
 mod handlers;
+mod home;
 use handlers::*;
 mod audio;
 mod bt;
@@ -29,7 +33,10 @@ mod sys;
 mod wifi;
 mod wu;
 mod labels;
+mod live;
+mod look;
 mod rows;
+mod security;
 mod draw;
 mod input;
 mod prompts;
@@ -58,7 +65,6 @@ use windows_sys::Win32::{
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const STORAGE_SENSE: &str = r"Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy";
 const NT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-const WINRUST_ARP: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WinRust";
 
 enum Row {
     /// On when the DWORD equals `on_when`; a missing value counts as `default`.
@@ -85,6 +91,12 @@ enum Row {
     Menu(menu::Entry),
     /// An optional Windows update (id, title, picked): its switch picks it for "Install selected".
     Optional(String, String, bool),
+    /// One row of the style gallery; like `Arrange`, every row draws its part of a two-row line of cards.
+    Styles(u8),
+    /// The colour circles, over two rows.
+    Swatches(u8),
+    /// One of the four slots of the wallpaper's picture, drawn like `Arrange`.
+    Preview(u8),
 }
 
 #[derive(Clone, Copy)]
@@ -99,6 +111,7 @@ enum Op {
     Monitor,  // which display the rows below act on
     Topology, // extend / duplicate / one screen only
     Primary,  // make the selected display the main one
+    BarHere,  // the topbar's taskbar on the selected display (not the main one)
     Screen,
     Sleep,
     Plan,
@@ -116,7 +129,22 @@ enum Op {
     HotName, // asks for the hotspot's network name
     HotPass, // asks for the hotspot's password
     UiLang, // the language of every WinRust program
+    Look(u8), // a setting of the WinRust bar, see look.rs
     WinRustAutoUpdate, // turns WinRust's scheduled auto-update on/off
+    LiveScreen, // which display the video rows below act on
+    LiveVolume,
+    LiveSpeed,
+    LiveFit,
+    LivePause,
+    FwDomain,
+    FwPrivate,
+    FwPublic,
+    SmartScreen,
+    Pua,
+    EdgeSmartScreen,
+    EdgePua,
+    Cfa,
+    MemoryIntegrity,
 }
 
 /// The languages the drop-down offers, in the order it shows them.
@@ -127,9 +155,12 @@ enum Cmd {
     Vpn(ext::Vpn),
     CleanTemp,
     EmptyBin,
-    Uninstall(String),
+    /// Check for a newer WinRust and install it now.
+    WinRustUpdate,
+    /// The uninstall command and the program's icon (file, index).
+    Uninstall(String, Option<(String, i32)>),
     BtPair(String),
-    BtUnpair(String),
+    BtDevice(String), // a paired device: click connects, right click offers to remove it
     BtScan,
     AppsSort,
     BtFiles(&'static str), // fsquirt.exe -send / -receive
@@ -138,7 +169,28 @@ enum Cmd {
     InstallPicked,
     PickUpdate(String),
     Wallpaper,
+    OpenShortcuts(Option<&'static str>),
+    /// A video from the Workshop: a click plays it.
+    Video(live::Video),
+    LiveOff,
+    /// Asks for a video of the user's own and plays it.
+    AddVideo,
+    ResetColors,
     DefaultApps,
+    /// Defender's command line tool with these arguments.
+    Defender(&'static [&'static str]),
+    /// Opens a Windows Security (`windowsdefender://`) page directly.
+    DefenderUri(&'static str),
+    /// Asks for a folder and scans it.
+    ScanFolder,
+    /// Takes this file out of quarantine.
+    Restore(String),
+    /// Toggles a Defender setting (or opens Windows Security when Tamper Protection locks it).
+    SecToggle(&'static str),
+    /// Asks for a folder and adds it as a Defender exclusion.
+    AddExclusion,
+    /// Removes a Defender path exclusion after a second click.
+    RemoveExclusion(String),
     Url(String),
 }
 
@@ -154,6 +206,8 @@ struct Page {
 struct App {
     pages: Vec<Page>,
     page: usize,
+    home: bool,           // the grid of pages is on screen instead of `page`
+    focus: Option<usize>, // the tile picked with the arrow keys
     dpi: i32,
     fonts: [isize; 6], // see refresh_fonts
     mono: bool,        // the fonts are the monospace ones of the terminal/tiling styles
@@ -163,7 +217,7 @@ struct App {
     hover: Option<usize>, // the clickable row under the pointer
     prompt: Option<Prompt>, // the bottom bar asks for a Wi-Fi password or a hidden network's name
     edit: isize,            // its text field (HWND), 0 when no prompt
-    brush: isize,           // the field's background brush
+    app_query: String,      // lowercase search text on the Apps page
     msg: Option<String>,    // a Wi-Fi status shown in the bottom bar
     connecting: Option<(String, String, bool)>, // (SSID, profile, profile made just now): waiting for the result
     ticks: u32,             // network refreshes since start: every 8th also scans
@@ -212,13 +266,15 @@ enum Prompt {
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
 /// Words that select each page, in the order of `pages()`.
-const PAGE_KEYS: [&[&str]; 10] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["about"]];
+const PAGE_KEYS: [&[&str]; 12] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["security", "defender"], &["shortcut", "hotkey", "keyboard"], &["about"]];
 
 const NET_PAGE: usize = 3;
 const BT_PAGE: usize = 4;
 const APPS_PAGE: usize = 5;
 const WU_PAGE: usize = 6;
 const MENU_PAGE: usize = 8;
+const SECURITY_PAGE: usize = 9;
+const SHORTCUTS_PAGE: usize = 10;
 
 thread_local! { static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
 thread_local! { static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
@@ -233,7 +289,6 @@ struct Theme {
     card: u32,
     sep: u32,
     hover: u32,
-    sel: u32,
     accent: u32,
     fg: u32,
     dim: u32,
@@ -244,7 +299,7 @@ struct Theme {
 use winrust_common::style::rgb;
 
 /// Icon and tile colour of each page, in the order of `pages()` (the coloured squares of macOS' System Settings).
-const ICONS: [(&str, u32); 10] = [
+const ICONS: [(&str, u32); 12] = [
     ("\u{E7F4}", rgb(10, 132, 255)),
     ("\u{E767}", rgb(255, 55, 95)),
     ("\u{E7E8}", rgb(48, 209, 88)),
@@ -254,14 +309,13 @@ const ICONS: [(&str, u32); 10] = [
     ("\u{E895}", rgb(52, 199, 89)),
     ("\u{E771}", rgb(191, 90, 242)),
     ("\u{E8FD}", rgb(255, 159, 10)),
+    ("\u{E83D}", rgb(48, 176, 199)),
+    ("\u{E765}", rgb(50, 173, 230)),
     ("\u{E946}", rgb(142, 142, 147)),
 ];
 
-const SIDE: i32 = 248;
 const ROW_H: i32 = 52;
 const ROWS_TOP: i32 = 84;
-const NAV_TOP: i32 = 14;
-const NAV_H: i32 = 40;
 const COL_MAX: i32 = 760;
 
 /// Desktop pixels <-> device pixels of the arrangement picture.
@@ -284,21 +338,28 @@ impl Map {
 
 enum Act {
     Menu(String, bool),
-    Page(usize),
+    Home,
     Flip(&'static str, &'static str, u32),
     Do(Op),
     Pick(Op, usize), // open the list of values of the row at this index
     Volume(f32, audio::Src),
     Cmd(Cmd),
     Arr(i32, i32),
+    Gallery(i32, u8), // x and the gallery row
+    Swatch(i32),
     Wifi(wifi::Net),
     Adapter(String),
+    SecCard(usize),
 }
+
+const MSG_TIMER: usize = 5;
+const MSG_MS: u32 = 2500;
 
 const WM_NOTE: u32 = 0x8000 + 3; // WM_APP + 3: lParam is a Box<String> for the bottom bar
 const WM_REFRESH: u32 = 0x8000 + 4; // WM_APP + 4: a thread finished, read the page again
 
 const WM_EDIT_KEY: u32 = 0x8000 + 2; // WM_APP + 2: Enter or Esc in the prompt's field (wParam = the key)
+const APP_SEARCH: i32 = 101;
 const EM_LIMITTEXT: u32 = 0xC5;
 const EM_SETSEL: u32 = 0xB1;
 const EM_SETMARGINS: u32 = 0xD3;
@@ -308,7 +369,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload(); // the style changed in the topbar menu: repaint in it
             frame(hwnd);
+            winrust_common::icons::apply(hwnd, 1);
             InvalidateRect(hwnd, null(), 0);
+            return 0;
+        }
+        if msg == winrust_common::shortcuts::msg() {
+            winrust_common::shortcuts::reload();
+            if APP.with_borrow(|a| a.page == SHORTCUTS_PAGE) {
+                refresh_page(hwnd);
+            } else {
+                InvalidateRect(hwnd, null(), 0);
+            }
             return 0;
         }
         match msg {
@@ -320,25 +391,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_SIZE | WM_SETTINGCHANGE => {
                 clamp_scroll(hwnd, 0);
                 let (ed, dpi) = APP.with_borrow(|a| (a.edit, a.dpi));
-                if ed != 0 {
+                let search = GetDlgItem(hwnd, APP_SEARCH);
+                if ed != 0 || !search.is_null() {
                     let mut rc: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut rc);
-                    let (_, e) = bar(rc.right, rc.bottom, dpi);
-                    MoveWindow(ed as HWND, e.left, e.top, e.right - e.left, e.bottom - e.top, 1);
+                    let (field, e) = if ed != 0 { (ed as HWND, bar(rc.right, rc.bottom, dpi).1) } else { (search, search_rect(rc.right, dpi).1) };
+                    MoveWindow(field, e.left, e.top, e.right - e.left, e.bottom - e.top, 1);
                 }
                 InvalidateRect(hwnd, null(), 0); // a changed theme repaints in it
+                0
+            }
+            WM_COMMAND if wp & 0xffff == APP_SEARCH as usize && wp >> 16 == EN_CHANGE as usize && lp != 0 && GetDlgItem(hwnd, APP_SEARCH) == lp as HWND => {
+                let text = edit_text(lp);
+                APP.with_borrow_mut(|a| filter_apps(a, &text));
+                refresh_page(hwnd);
                 0
             }
             WM_CTLCOLOREDIT => {
                 let t = theme();
                 SetTextColor(wp as HDC, t.fg);
-                SetBkColor(wp as HDC, t.bg);
-                let b = CreateSolidBrush(t.bg);
-                let old = APP.with_borrow_mut(|a| std::mem::replace(&mut a.brush, b as isize));
-                if old != 0 {
-                    DeleteObject(old as _);
-                }
-                b as LRESULT
+                let bg = if GetDlgCtrlID(lp as HWND) == APP_SEARCH { t.card } else { t.bg };
+                SetBkColor(wp as HDC, bg);
+                SetDCBrushColor(wp as HDC, bg);
+                GetStockObject(DC_BRUSH) as LRESULT
             }
             WM_EDIT_KEY => {
                 if wp == VK_RETURN as usize {
@@ -373,14 +448,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_NOTE => {
                 let m = *Box::from_raw(lp as *mut String);
                 APP.with_borrow_mut(|a| a.msg = Some(m));
+                SetTimer(hwnd, MSG_TIMER, MSG_MS, None);
                 refresh_page(hwnd);
                 0
             }
             WM_REFRESH => {
                 if let Some(m) = bt::take_note() {
                     APP.with_borrow_mut(|a| a.msg = Some(m));
+                    SetTimer(hwnd, MSG_TIMER, MSG_MS, None);
                 }
                 refresh_page(hwnd);
+                0
+            }
+            WM_TIMER if wp == MSG_TIMER => {
+                KillTimer(hwnd, MSG_TIMER);
+                let cleared = APP.with_borrow_mut(|a| a.prompt.is_none() && a.connecting.is_none() && a.msg.take().is_some());
+                if cleared {
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 0
             }
             WM_TIMER if wp == 3 => {
@@ -411,7 +496,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_MOUSEWHEEL => {
-                clamp_scroll(hwnd, -((wp >> 16) as i16 as i32) / 120 * ROW_H);
+                let by = home::FX.with_borrow_mut(|f| f.wheel((wp >> 16) as i16));
+                APP.with_borrow_mut(|a| a.hover = None);
+                clamp_scroll(hwnd, by);
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
@@ -426,7 +513,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if page == BT_PAGE {
                     bt::refresh(ping);
                 }
-                if page != APPS_PAGE {
+                // not in the middle of a scroll: reading the rows would stall a frame
+                if page != APPS_PAGE && !APP.with_borrow(|a| a.home) && !home::FX.with_borrow(|f| f.moving()) {
                     refresh_page(hwnd); // the pages whose values change by themselves
                 }
                 SetTimer(hwnd, 2, 4000, None);
@@ -443,13 +531,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_MOUSEMOVE => on_mousemove(hwnd, lp),
             WM_MOUSELEAVE => {
-                if APP.with_borrow_mut(|a| a.hover.take().is_some()) {
+                let back = home::FX.with_borrow_mut(|f| std::mem::take(&mut f.back_hover));
+                if APP.with_borrow_mut(|a| a.hover.take().is_some()) || back {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
             }
             WM_LBUTTONUP => {
                 ReleaseCapture();
+                release_tile(hwnd, lp);
                 let dropped = APP.with_borrow_mut(|a| {
                     a.drag = None;
                     a.arr.take().map(|d| (d, a.layout.clone()))
@@ -486,12 +576,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
+/// The page index a CLI argument selects, or None for the home grid (no arg, blank, or bare `ms-settings:` in any case).
+fn start_page(arg: Option<&str>) -> Option<usize> {
+    let a = arg?.trim();
+    (!a.is_empty() && !a.eq_ignore_ascii_case("ms-settings:")).then(|| page_for(a))
+}
+
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--nightlight") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--sec") {
+        std::process::exit(security::run_cli(&args[2..])); // elevated helper for system security writes
+    }
+    if args.get(1).map(String::as_str) == Some("--nightlight") {
         return ext::night_helper(); // the colour filter's background process, see ext.rs
     }
     // the bar's quick settings tile switches the same filter as the Display page
-    if let [_, cmd, k] = &std::env::args().collect::<Vec<_>>()[..] && cmd == "--nightset" {
+    if let [_, cmd, k] = &args[..] && cmd == "--nightset" {
         return ext::set_night(k.parse().unwrap_or(0));
     }
     audio::init();
@@ -501,9 +601,9 @@ fn main() {
         windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()); // for the smooth rounded shapes
         SetProcessDPIAware();
         let dpi = GetDpiForSystem() as i32;
-        let start = std::env::args().nth(1).map_or(0, |a| page_for(&a));
+        let start = start_page(std::env::args().nth(1).as_deref());
         let (pg, lay) = (pages(), display::layout()); // read before the borrow: COM calls inside can run the window procedure
-        APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout) = (pg, start, dpi, lay));
+        APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout) = (pg, start.unwrap_or(0), dpi, lay));
         refresh_fonts();
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustSettings"));
         let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
@@ -511,9 +611,14 @@ fn main() {
         let p = winrust_common::place::centered(940 * dpi / 96, 620 * dpi / 96);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
         frame(hwnd);
+        winrust_common::icons::apply(hwnd, 1);
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
         wifi::watch(hwnd);
-        goto(hwnd, start); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)
+        if let Some(page) = start {
+            goto(hwnd, page); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)
+        } else {
+            APP.with_borrow_mut(|a| a.home = true);
+        }
         SetTimer(hwnd, 2, 4000, None);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
@@ -526,6 +631,47 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn program(name: &str, date: &str) -> ext::App {
+        ext::App {
+            name: name.into(), search_name: name.to_lowercase(), date: date.into(),
+            uninstall: format!("remove {name}"), version: String::new(), kb: 0, icon: None,
+        }
+    }
+
+    #[test]
+    fn app_search_keeps_actions_with_their_names_and_resets_confirmation() {
+        let apps = [program("Alpha Éditeur", "20240101"), program("Beta", ""), program("Éditeur Pro", "20250101")];
+        let mut a = App { scroll: 120, armed: Some("Beta".into()), hover: Some(2), ..App::default() };
+        filter_apps(&mut a, "  ÉDIT  ");
+        assert_eq!((a.scroll, a.armed, a.hover), (0, None, None));
+        for (by_date, first) in [(false, "Alpha Éditeur"), (true, "Éditeur Pro")] {
+            let rows = apps_rows(&apps, &a.app_query, by_date);
+            assert_eq!(rows.len(), 5);
+            assert!(matches!(&rows[0], Row::Header(s) if s.contains("2 / 3")));
+            assert!(matches!(&rows[3], Row::Item(name, _, Cmd::Uninstall(cmd, _)) if name == first && cmd == &format!("remove {first}")));
+        }
+    }
+
+    #[test]
+    fn search_includes_late_entries_and_no_match_is_inert() {
+        let apps: Vec<_> = (0..501).map(|i| program(&format!("Tool {i:03}"), "")).collect();
+        assert_eq!(apps_rows(&apps, "", false).len(), 504);
+        assert!(matches!(&apps_rows(&apps, "500", false)[3], Row::Item(name, _, _) if name == "Tool 500"));
+        assert!(matches!(&apps_rows(&apps, "missing", false)[..], [Row::Header(_), Row::Item(_, _, Cmd::DefaultApps), Row::Item(_, _, Cmd::AppsSort), Row::Info(_, _)]));
+    }
+
+    #[test]
+    fn search_stays_in_the_title_area_at_different_scales() {
+        for dpi in [96, 120, 144, 192] {
+            for width in [560, 720, 940, 1600] {
+                let cw = width * dpi / 96;
+                let (r, e) = search_rect(cw, dpi);
+                assert!(r.left > col(cw, dpi).0 && r.right <= cw && r.bottom < (ROWS_TOP - 8) * dpi / 96);
+                assert!(r.left < e.left && e.left < e.right && e.right < r.right && r.top < e.top && e.bottom < r.bottom);
+            }
+        }
+    }
 
     #[test]
     fn toggle_state_follows_value_and_default() {
@@ -580,9 +726,13 @@ mod tests {
         assert_eq!(os_name("Windows 10 Pro", 26100), "Windows 11 Pro");
         assert_eq!(os_name("Windows 10 Pro", 19045), "Windows 10 Pro");
         assert_eq!(gb(16 << 30), "16.0 GB");
-        assert_eq!((page_for("ms-settings:about"), page_for("more"), page_for("ms-settings:display"), page_for("")), (9, 0, 0, 0));
+        assert_eq!((page_for("ms-settings:about"), page_for("more"), page_for("ms-settings:display"), page_for("")), (11, 0, 0, 0));
+        assert_eq!(page_for("ms-settings:windowsdefender"), SECURITY_PAGE);
+        assert_eq!(page_for("ms-settings:shortcuts"), SHORTCUTS_PAGE);
         assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 7));
         assert_eq!((page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")), (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE));
         assert_eq!((page_for("ms-settings:powersleep"), page_for("ms-settings:storagesense")), (2, 2));
+        assert_eq!((start_page(None), start_page(Some("")), start_page(Some("  ")), start_page(Some("ms-settings:")), start_page(Some(" MS-Settings: "))), (None, None, None, None, None));
+        assert_eq!((start_page(Some("ms-settings:display")), start_page(Some("sound"))), (Some(0), Some(1)));
     }
 }

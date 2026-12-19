@@ -13,26 +13,37 @@ static ASK: Mutex<Option<Instant>> = Mutex::new(None);
 static UPDATE_STARTED: OnceLock<()> = OnceLock::new();
 static WATCH_STARTED: OnceLock<()> = OnceLock::new();
 
+/// Locks without panicking on a poisoned mutex: this runs on UI paint paths, and a probe thread dying must not
+/// take the panel or the settings page down with it.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The login page found by the latest probe, if the network is behind a captive portal.
 pub fn current() -> Option<String> {
-    PORTAL.lock().unwrap().clone()
+    lock(&PORTAL).clone()
 }
 
 fn store(url: Option<String>) {
-    *PORTAL.lock().unwrap() = url;
+    *lock(&PORTAL) = url;
 }
 
 /// On-demand probe for the Wi-Fi panel: called while the panel paints. `offline` = connected but without internet.
 /// Keeps the probe running for four seconds after the last call and returns the login page found so far; the probe
 /// runs on its own thread so painting never waits on the network.
 pub fn update(offline: bool) -> Option<String> {
-    if offline {
-        *ASK.lock().unwrap() = Some(Instant::now());
+    if !offline {
+        // the connection is back: drop the stale sign-in link at once instead of leaving it up until the probe
+        // thread notices nobody is asking any more
+        *lock(&ASK) = None;
+        store(None);
+        return None;
     }
+    *lock(&ASK) = Some(Instant::now());
     UPDATE_STARTED.get_or_init(|| {
         std::thread::spawn(|| loop {
             // stop probing once the panel has not asked for a few seconds (closed, or the network is fine again)
-            let wanted = ASK.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+            let wanted = lock(&ASK).is_some_and(|t| t.elapsed() < Duration::from_secs(4));
             if wanted {
                 store(probe());
             }
