@@ -214,6 +214,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                 });
                 if let Some((cached, fetch, i)) = need_icon {
                     let sys = match fetch {
+                        Some((dir, name, is_dir)) if !desk() => icon_soon(h, &dir, i, &name, is_dir),
                         Some((dir, name, is_dir)) => {
                             let idx = icon_of(&dir.join(&name), is_dir);
                             store_row_icon(&dir, i, &name, is_dir, idx);
