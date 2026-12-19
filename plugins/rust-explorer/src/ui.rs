@@ -1209,9 +1209,29 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 
 // ---------- navigation pane (left): quick access folders and the drives, like Explorer's ----------
 
-pub const NAV_W: i32 = 232;
+pub const NAV_W: i32 = 139; // the sidebar's default width: 60% of Explorer's 232; draggable at its right edge
 const NAV_ROW: i32 = 34;
 const NAV_HEAD: i32 = 32;
+
+// The sidebar's width (DIP), remembered across sessions and dragged at the pane's right edge (nav_proc).
+thread_local! { static NAV_W_CUR: Cell<i32> = const { Cell::new(0) }; }
+fn nav_width_file() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\nav-width.txt") }
+fn nav_w() -> i32 {
+    NAV_W_CUR.with(|c| {
+        let v = c.get();
+        if v == 0 {
+            let s = std::fs::read_to_string(nav_width_file()).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(NAV_W);
+            let s = s.clamp(80, 420);
+            c.set(s);
+            s
+        } else { v }
+    })
+}
+fn save_nav_w() {
+    let w = nav_w();
+    if let Some(d) = nav_width_file().parent() { let _ = std::fs::create_dir_all(d); }
+    let _ = std::fs::write(nav_width_file(), w.to_string());
+}
 
 #[derive(PartialEq)]
 struct NavItem { title: String, path: PathBuf, glyph: &'static str, cap: Option<(u64, u64)> } // empty path = section heading; cap = (free, total) bytes of a drive
@@ -1356,7 +1376,8 @@ struct Drive { root: String, title: String, kind: &'static str, cap: Option<(u64
 thread_local! { static DRIVES: RefCell<Vec<Drive>> = const { RefCell::new(Vec::new()) }; }
 
 fn drive_inventory() -> Vec<Drive> {
-    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, QueryDosDeviceW};
+    use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
     let mut drives = Vec::new();
     unsafe {
         let mask = GetLogicalDrives();
@@ -1373,7 +1394,9 @@ fn drive_inventory() -> Vec<Drive> {
                 6 => (t!("RAM-диск", "RAM disk", ja: "RAM ディスク", pt: "Disco RAM", zh: "内存盘"), SIID_DRIVEFIXED),
                 _ => continue,
             };
-            // Do not query a network share's metadata: an unavailable share can stall the UI.
+            // A dead network share can stall volume queries, so a mapped drive's name comes from the DOS device table
+            // ("\\Device\\LanmanRedirector\\;V:00abc\\NAS\\Adult", a local lookup that never touches the network).
+            // Its free space still comes from the share itself: the This PC tiles show the capacity bar.
             let mut label = [0u16; 64];
             let mut cap = None;
             if icon != SIID_DRIVENET && GetVolumeInformationW(path.as_ptr(), label.as_mut_ptr(), label.len() as u32,
@@ -1384,8 +1407,31 @@ fn drive_inventory() -> Vec<Drive> {
                     cap = Some((free, total));
                 }
             }
+            if icon == SIID_DRIVENET {
+                let (mut free, mut total) = (0u64, 0u64);
+                if GetDiskFreeSpaceExW(path.as_ptr(), &mut free, &mut total, ptr::null_mut()) != 0 && total > 0 {
+                    cap = Some((free, total));
+                }
+            }
             let label = wstr(label.as_ptr());
-            let name = if label.is_empty() { kind } else { &label };
+            let share = if label.is_empty() && icon == SIID_DRIVENET {
+                // The mapped folder's name: prefer the MPR connection table (the exact remote name), then the DOS
+                // device table. Both take the drive letter WITHOUT the trailing backslash ("V:", not "V:\\").
+                let devname = w(&format!("{letter}:"));
+                let mut remote = [0u16; 300];
+                let mut n = remote.len() as u32;
+                let s = if WNetGetConnectionW(devname.as_ptr(), remote.as_mut_ptr(), &mut n) == 0 {
+                    wstr(remote.as_ptr())
+                } else {
+                    let mut dev = [0u16; 300];
+                    if QueryDosDeviceW(devname.as_ptr(), dev.as_mut_ptr(), dev.len() as u32) != 0 {
+                        wstr(dev.as_ptr())
+                    } else { String::new() }
+                };
+                // the mapped folder's name: the remote path's last component ("\\NAS\\Adult" -> "Adult")
+                s.split('\\').next_back().filter(|c| !c.is_empty() && (s.contains(';') || s.starts_with("\\\\"))).map(str::to_string).unwrap_or_default()
+            } else { String::new() };
+            let name = if label.is_empty() { if share.is_empty() { kind } else { &share } } else { &label };
             drives.push(Drive { root, title: format!("{name} ({letter}:)"), kind, cap, icon });
         }
     }
@@ -1457,7 +1503,7 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     let (chrome, main_list, glist) = ST.with(|c| c.try_borrow().map_or((ptr::null_mut(), ptr::null_mut(), ptr::null_mut()), |s| (s.tab, s.main_list, s.glist)));
     let nav = NAVWND.get() as HWND;
     let (top, status) = (sc(CHROME_H), sc(STATUS_H));
-    let nw = if cw > sc(760) { sc(NAV_W) } else { 0 };
+    let nw = if cw > sc(760) { sc(nav_w()) } else { 0 };
     let h = (ch - top - status).max(0);
     MoveWindow(chrome, 0, 0, cw, top, 1);
     MoveWindow(nav, 0, top, nw, h, 1);
@@ -1566,12 +1612,35 @@ unsafe fn paint_nav(hwnd: HWND) {
 }
 
 pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+    let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+    // The right edge of the pane is a width grip: drag it to resize the sidebar (the width is remembered).
+    thread_local! { static RESIZE: Cell<Option<(i32, i32)>> = const { Cell::new(None) }; } // (start x, start width in DIP)
+    let grip = |h: HWND| { let mut cr: RECT = std::mem::zeroed(); unsafe { GetClientRect(h, &mut cr) }; cr.right - sc(6) };
     match m {
+        WM_SETCURSOR => {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            ScreenToClient(h, &mut pt);
+            if pt.x >= grip(h) {
+                SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEWE));
+                return 1;
+            }
+            return DefWindowProcW(h, m, wp, lp);
+        }
         WM_PAINT => paint_nav(h),
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
         WM_MOUSEMOVE => {
+            if let Some((sx, sw)) = RESIZE.get() {
+                let nd = (sw + ((x - sx) as f32 / SCALE.get()).round() as i32).clamp(80, 420);
+                NAV_W_CUR.set(nd);
+                let p = GetParent(h);
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(p, &mut cr);
+                layout_children(cr.right, cr.bottom);
+                InvalidateRect(h, ptr::null(), 0);
+                return 0;
+            }
             let k = nav_hit(y).map_or(-1, |i| i as i32);
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
@@ -1586,6 +1655,11 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_LBUTTONUP => {
+            if RESIZE.take().is_some() {
+                ReleaseCapture();
+                save_nav_w();
+                return 0;
+            }
             if let Some((i, _, moving)) = NAVDRAG.take() {
                 let gap = NAVGAP.take().filter(|_| in_pane(h, (lp & 0xFFFF) as i16 as i32));
                 ReleaseCapture();
@@ -1600,9 +1674,10 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         // the capture went elsewhere (Alt+Tab, a popup): the drag is called off
-        WM_CAPTURECHANGED if NAVDRAG.get().is_some() => {
+        WM_CAPTURECHANGED if NAVDRAG.get().is_some() || RESIZE.get().is_some() => {
             NAVDRAG.set(None);
             NAVGAP.set(None);
+            RESIZE.set(None);
             InvalidateRect(h, ptr::null(), 0);
         }
         WM_MOUSELEAVE => { NAVHOT.set(-1); InvalidateRect(h, ptr::null(), 0); }
@@ -1625,6 +1700,11 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_LBUTTONDOWN => {
+            if x >= grip(h) {
+                RESIZE.set(Some((x, nav_w())));
+                SetCapture(h);
+                return 0;
+            }
             if let Some(i) = nav_hit(y) {
                 PRESS.set((5000 + i as i32, now()));
                 InvalidateRect(h, ptr::null(), 0);
