@@ -84,7 +84,9 @@ mod snapview; // the drag-to-edge snap's rule and its preview while dragging
 mod winkeys; // Win+arrow keys without Explorer: the snap table and its geometry, pure (host-tested)
 mod jump; // the apps' own jump lists in the right-click menu
 mod gesture; // three-finger touchpad swipes: the rule, pure (host-tested)
-mod touchpad; // the touchpad's contacts through Raw Input, for those swipes
+mod ptp; // a precision touchpad's reports put together into frames in mm, pure (host-tested)
+mod swipes; // Windows' own swipe setting and the part the bar takes over, pure (host-tested)
+mod touchpad; // the touchpad swipes taken over from Explorer: its setting, Raw Input, acting on a swipe
 use geometry::*;
 pub(crate) use options::*;
 use popups::*;
@@ -808,7 +810,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         hist::invalidate();
         return 0;
     }
-    if msg == WM_SETTINGCHANGE { clear_clock_date(); } // regional formats can change during the day
+    if msg == WM_SETTINGCHANGE {
+        clear_clock_date(); // regional formats can change during the day
+        touchpad::setting_changed(hwnd, lp); // the touchpad swipes changed in Settings
+    }
     if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP) { dnd::bar_press(msg == WM_LBUTTONDOWN); }
     if (msg == WM_THEMECHANGED || (msg == WM_SETTINGCHANGE && wp == 0)) && i18n::style::refresh_windows_look() {
         // A saved look can change the bar's shape and opacity too, not just its RGB palette.
@@ -860,6 +865,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             touchpad::input(lp);
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
+        WM_INPUT_DEVICE_CHANGE => touchpad::device_change(wp, lp),
         msg if msg == winrust_common::fg::WM_FORCE => {
             winrust_common::fg::take_foreground(hwnd);
             return 0;
@@ -1178,6 +1184,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SHAppBarMessage(ABM_REMOVE, &mut ab);
             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
             second::release();
+            touchpad::give_back();
             show_taskbar(OLD_STATE.get());
             forget_taskbar_state();
             DestroyWindow(HOST.replace(null_mut()));
@@ -1197,7 +1204,14 @@ fn main() {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             std::process::exit(if activate_here(id) { 0 } else { 1 }); // the exit code tells whether the app started
         }
+        // `topbar --swipes-notify`: the elevated bar's helper with the user's token, tells Explorer the swipe setting changed
+        if std::env::args().any(|a| a == "--swipes-notify") {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            std::process::exit(if touchpad::notify_here() { 0 } else { 1 });
+        }
         if std::env::args().any(|a| a == "--restore") {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            touchpad::give_back(); // a killed bar left Windows' touchpad swipes handed to nobody
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
             forget_taskbar_state();
             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // a killed bar's reserved strip
@@ -1380,7 +1394,7 @@ fn main() {
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
         SetTimer(hwnd, LANG_TIMER, 80, None); // Shift can change IME mode without changing the layout or focus
         BAR.store(hwnd as isize, Relaxed);
-        touchpad::listen(hwnd); // three-finger swipe down: Explorer's own does nothing while its taskbar is hidden
+        touchpad::start(hwnd); // the three-finger swipes Explorer cannot do (or does with its own switcher) without its taskbar
         i18n::shortcuts::allow_broadcast(hwnd as _); // the bar may run elevated, rust-shortcuts does not
         shared::let_users_write();
         hist::init(hwnd);

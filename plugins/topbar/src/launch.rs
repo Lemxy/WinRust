@@ -46,6 +46,25 @@ pub(super) unsafe fn open_launcher() -> bool {
     true
 }
 
+/// rs-launcher's card modes: the WM_HOTKEY ids of its own hotkeys.
+pub(crate) const LAUNCHER_SEARCH: usize = 1;
+pub(crate) const LAUNCHER_RUN: usize = 2;
+pub(crate) const LAUNCHER_STORE: usize = 3;
+
+/// rs-launcher's window; null when it is not running.
+pub(crate) unsafe fn launcher_window() -> HWND {
+    FindWindowW(wide("rs_launcher").as_ptr(), null())
+}
+
+/// Opens rs-launcher's card (`launcher_window`) in a mode. The card must take the keyboard, or the typing goes to the window
+/// below: its process may come to the front.
+pub(crate) unsafe fn show_launcher(h: HWND, mode: usize) {
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, &mut pid);
+    AllowSetForegroundWindow(pid);
+    PostMessageW(h, WM_HOTKEY, mode, 0);
+}
+
 /// Right-click menu of the Start button (Win+X): opens at screen x `cx`.
 pub(super) unsafe fn start_menu(cx: i32) {
     let (mut items, mut targets, mut letters) = (Vec::new(), Vec::new(), Vec::new());

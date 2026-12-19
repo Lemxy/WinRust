@@ -5,14 +5,11 @@ use super::*;
 
 /// Start's banner: the mod store lives in the search card (rs-launcher), opened on its "mods" page (hotkey id 3).
 pub(super) unsafe fn open_store() -> bool {
-    let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
+    let h = launcher_window();
     if h.is_null() {
         return false;
     }
-    let mut pid = 0;
-    GetWindowThreadProcessId(h, &mut pid);
-    AllowSetForegroundWindow(pid); // the card must take the keyboard
-    PostMessageW(h, WM_HOTKEY, 3, 0);
+    show_launcher(h, LAUNCHER_STORE);
     true
 }
 
