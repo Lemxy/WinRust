@@ -327,8 +327,19 @@ pub(crate) fn compute_widths(avail: i32, gap: i32, compact_n: i32, labeled_n: i3
 }
 
 /// The x to draw `key` at when its slot is at `target`: a step of the glide from where it was; asks for another frame until it arrives.
+/// With Windows' animation effects off it sits at the target at once.
 pub(super) fn slide_x(key: &Option<DragButton>, target: i32) -> i32 {
     let Some(key) = key else { return target };
+    if !winrust_common::motion::enabled() {
+        SLIDE.with_borrow_mut(|v| {
+            if let Some(i) = v.iter().position(|(k, _)| k == key) {
+                v[i].1 = target as f32;
+            } else {
+                v.push((key.clone(), target as f32));
+            }
+        });
+        return target;
+    }
     SLIDE.with_borrow_mut(|v| {
         let at = match v.iter_mut().find(|(k, _)| k == key) {
             Some(e) => e,
@@ -416,7 +427,7 @@ pub(super) fn layout(w: i32) -> Layout {
         let bell = if mac::bell_w() > 0 { mac::bell_w() + g } else { 0 }; // the bell stands between them and the clock
         let power = (clock.0 - g - bell - sc(32) * power_keys().len() as i32, clock.0 - g - bell);
         let sys = (power.0 - sys_w(), power.0);
-        let wid = (sys.0 - g - widgets::width(), sys.0 - g);
+        let wid = (sys.0 - g - widgets::width() - argus::width(), sys.0 - g);
         let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
         let start_w = mac::cell();
         let n = primary_n() as i32;
@@ -435,7 +446,7 @@ pub(super) fn layout(w: i32) -> Layout {
         (clock.0 - sc(4) - sc(32) * power_keys().len() as i32, clock.0 - sc(4))
     };
     let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
-    let wid = (sys.0 - widgets::width(), sys.0);
+    let wid = (sys.0 - widgets::width() - argus::width(), sys.0);
     let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
     let sl = i18n::style::start_left();
     let btns_len = primary_n() as i32;

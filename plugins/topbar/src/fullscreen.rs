@@ -7,6 +7,33 @@ thread_local! {
     pub(super) static DESK_T: Cell<u64> = const { Cell::new(0) }; // last moment the bar had a reason to stay on the desktop
     pub(super) static FS_OFF: Cell<u64> = const { Cell::new(0) }; // when a fullscreen window was last missing, ms (0 = it is there)
     pub(super) static FS_POLL: Cell<bool> = const { Cell::new(true) }; // timer 3 runs (set in main)
+    static FS_FRONT: Cell<(isize, u64)> = const { Cell::new((0, 0)) }; // the window that holds the front and since when, ms
+}
+
+/// How long another program's window must have held the front before a minimized full screen window counts as left.
+const FRONT_STABLE_MS: u64 = 200;
+
+/// A full screen window that is minimized or hidden while another program's window holds the front has been left (Win key,
+/// Win+D, the game stepped aside): no game mode switch looks like that, so the bar need not wait out the settling time.
+/// `stable_ms` is how long that other window has held the front.
+pub(super) fn left_for_real(minimized: bool, other_program_in_front: bool, stable_ms: u64) -> bool {
+    minimized && other_program_in_front && stable_ms >= FRONT_STABLE_MS
+}
+
+/// How long `fg` has held the front, when it is an ordinary shown window of another program than `w`.
+unsafe fn front_of_another_program(w: HWND, fg: HWND) -> Option<u64> {
+    let now = now_ms();
+    let (was, since) = FS_FRONT.get();
+    let since = if was == fg as isize {
+        since
+    } else {
+        FS_FRONT.set((fg as isize, now));
+        now
+    };
+    let (mut mine, mut theirs) = (0u32, 0u32);
+    GetWindowThreadProcessId(w, &mut mine);
+    GetWindowThreadProcessId(fg, &mut theirs);
+    (!fg.is_null() && IsWindowVisible(fg) != 0 && IsIconic(fg) == 0 && theirs != mine).then(|| now.saturating_sub(since))
 }
 
 /// True when the foreground window covers the whole primary monitor (game, F11 video, presentation).
@@ -29,6 +56,37 @@ pub(crate) unsafe fn quns_fullscreen() -> bool {
 /// very monitor: working on another screen does not end a video or a game on this one.
 pub(super) fn keeps_fullscreen(is_fg: bool, fg_is_desktop: bool, fg_on_its_monitor: bool) -> bool {
     is_fg || fg_is_desktop || !fg_on_its_monitor
+}
+
+/// True while a full-screen capture overlay owns the foreground (Windows Snipping Tool / ScreenClippingHost, Snipaste,
+/// PixPin and the other tools listed in `fg_covers`). `fg_covers` lets the bar stay visible under them; the work area
+/// they reset in the meantime is not drift to fight, or the correction budget would be spent before they close.
+pub(super) unsafe fn capture_overlay_fullscreen() -> bool {
+    let fg = GetForegroundWindow();
+    if fg.is_null() || IsWindowVisible(fg) == 0 {
+        return false;
+    }
+    let mut r: RECT = zeroed();
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetWindowRect(fg, &mut r) == 0 || GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+        return false;
+    }
+    let m = mi.rcMonitor;
+    if r.left > m.left || r.top > m.top || r.right < m.right || r.bottom < m.bottom {
+        return false;
+    }
+    let file = exe_of(fg).to_lowercase();
+    let file = file.rsplit('\\').next().unwrap_or("");
+    let capture = file.starts_with("sniplite")
+        || [
+            "snippingtool.exe", "screenclippinghost.exe", "snipaste.exe", "pixpin.exe", "fscapture.exe",
+            "greenshot.exe", "sharex.exe", "screentogif.exe", "flameshot.exe", "winshuncapture.exe",
+            "picpick.exe",
+        ].contains(&file);
+    let exs = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+    let overlay = exs & WS_EX_TOPMOST != 0 && exs & WS_EX_APPWINDOW == 0 && exs & (WS_EX_TOOLWINDOW | WS_EX_LAYERED) != 0;
+    capture || overlay
 }
 
 /// Every monitor a fullscreen window covers: the foreground one's, and those of windows seen fullscreen that still are.
@@ -146,6 +204,13 @@ pub(super) unsafe fn fs_settled(now_fs: bool) -> bool {
     // the same window back with a frame (video left fullscreen) or gone: no game switching, no wait (#269)
     let w = FS_WND.get() as HWND;
     if !w.is_null() && (IsWindow(w) == 0 || (GetForegroundWindow() == w && IsIconic(w) == 0 && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION)) {
+        FS_OFF.set(0);
+        return false;
+    }
+    // minimized or hidden, and another program's window has held the front for a moment: the user left it, no waiting (a
+    // game that only switches modes keeps its window shown)
+    let front = front_of_another_program(w, GetForegroundWindow());
+    if !w.is_null() && left_for_real(IsIconic(w) != 0 || IsWindowVisible(w) == 0, front.is_some(), front.unwrap_or(0)) {
         FS_OFF.set(0);
         return false;
     }
@@ -272,6 +337,14 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
             fly::close_now();
             hide_tip(hwnd);
             thumbs::hide_preview();
+        } else {
+            // coming back: re-assert the appbar strip and the work area at once. A fullscreen app can leave the
+            // work area reset on the way out (#601), and Explorer's answer to our last correction is then the
+            // only word — with the drift gate quiet, maximized windows sat under the bar for up to a minute
+            // (the "windows under the taskbar after a fullscreen video" report). One place() now, and the gate
+            // is fresh for whatever Explorer answers with.
+            reset_drift_gate();
+            place(hwnd);
         }
         bar_anim(hwnd);
     }

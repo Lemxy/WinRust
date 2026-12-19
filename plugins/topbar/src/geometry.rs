@@ -18,18 +18,20 @@ pub(super) fn vert() -> bool {
     matches!(i18n::style::side(), i18n::style::Side::Left | i18n::style::Side::Right)
 }
 
-/// Whether the bottom-edge bar uses the floating layout (always for Dock and the macOS style; otherwise only when autohide and the option are on).
-pub(super) fn floats(s: Style, side: i18n::style::Side, autohide: bool, enabled: bool) -> bool {
-    side == i18n::style::Side::Bottom && (matches!(s, Style::Dock | Style::Mac) || (autohide && enabled))
+/// Whether the bottom-edge bar uses the floating layout: always for Dock and the macOS style, with the floating dock
+/// option on (the bar then floats over windows that keep the whole screen), or otherwise only when autohide and the
+/// option are on.
+pub(super) fn floats(s: Style, side: i18n::style::Side, autohide: bool, enabled: bool, float_dock: bool) -> bool {
+    side == i18n::style::Side::Bottom && (matches!(s, Style::Dock | Style::Mac) || float_dock || (autohide && enabled))
 }
 
 pub(super) fn floating_bar() -> bool {
-    !matches!(style(), Style::Dock | Style::Mac) && floats(style(), i18n::style::side(), i18n::style::autohide(), i18n::style::floating())
+    !matches!(style(), Style::Dock | Style::Mac) && floats(style(), i18n::style::side(), i18n::style::autohide(), i18n::style::floating(), opt(Opt::FloatDock) != 0)
 }
 
 /// The floating dock (a pill in the middle of the bottom edge); the macOS style is a dock too.
 pub(super) fn dock() -> bool {
-    floats(style(), i18n::style::side(), i18n::style::autohide(), i18n::style::floating())
+    floats(style(), i18n::style::side(), i18n::style::autohide(), i18n::style::floating(), opt(Opt::FloatDock) != 0)
 }
 /// The macOS style.
 pub(super) fn mac() -> bool {
@@ -112,7 +114,7 @@ pub(super) unsafe fn fit_content_w() -> Option<i32> {
         + if start_left { compact_w + gap } else { 0 }
         + if opt(Opt::NoGear) == 0 { sc(GEAR_X.1 + 6) } else { 0 };
     let right = sc(6) + clock_w() + sc(4) + sc(32) * power_keys().len() as i32
-        + sc(4) + sys_w() + widgets::width() + sc(24) * tray_count() as i32 + sc(16);
+        + sc(4) + sys_w() + widgets::width() + argus::width() + sc(24) * tray_count() as i32 + sc(16);
     Some(fit::content_width(compact_n, labeled_n, gap, compact_w, label_max, left, right))
 }
 
@@ -132,14 +134,23 @@ pub(super) unsafe fn pop_room() -> i32 {
     if vert() { sh - sc(16) } else if at_top() { sh - bar_h() - sc(16) } else { bar_top() - sc(16) }
 }
 
+pub(super) fn display_scale() -> f32 {
+    let s = SCALE.get();
+    if (s - 1.0).abs() > 0.001 {
+        s
+    } else {
+        f32::from_bits(SCALE_BITS.load(Relaxed))
+    }
+}
+
 pub(super) fn sc(v: i32) -> i32 {
-    (v as f32 * SCALE.get()) as i32
+    (v as f32 * display_scale()) as i32
 }
 
 /// Taskbar symbols use the chosen size; slots and hit targets stay unchanged.
 pub(super) fn icon_sc(v: i32) -> i32 {
     if mac_dock() {
-        return ((v as f32 * mac::side().1 * SCALE.get()).round() as i32).max(1); // the Oxid dock: by its height
+        return ((v as f32 * mac::side().1 * display_scale()).round() as i32).max(1); // the Oxid dock: by its height
     }
     sc((v as f32 * i18n::style::icon_size() as f32 / 100.0).round() as i32).max(1)
 }

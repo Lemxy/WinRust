@@ -16,6 +16,7 @@ enum Hit {
     Side(usize),
     Row(usize),
     Chip(usize, usize),
+    Search,
 }
 
 enum Kind {
@@ -74,6 +75,47 @@ fn flip(o: Opt) {
     crate::set_opt(o, (crate::opt(o) == 0) as u32);
 }
 
+/// A setting answers the search when the typed text is part of its label or its hint (case does not matter).
+fn row_matches(label: &str, hint: &str, q: &str) -> bool {
+    let q = q.trim().to_lowercase();
+    !q.is_empty() && (label.to_lowercase().contains(&q) || hint.to_lowercase().contains(&q))
+}
+
+/// The rows the content shows: the chosen section's, or, while there is text in the search, every setting of every
+/// section whose label or hint carries it — each one an action that opens the row in its own section, in view and
+/// with the focus ring on.
+unsafe fn current_rows() -> Vec<Row> {
+    let q = Q.with_borrow(|q| q.clone());
+    if q.trim().is_empty() {
+        return rows(SEC.get());
+    }
+    let secs = sections();
+    let mut v: Vec<Row> = Vec::new();
+    for s in 0..secs.len() {
+        for (i, r) in rows(s).into_iter().enumerate() {
+            if r.live() && row_matches(&r.label, &r.hint, &q) {
+                let name = secs[s].1;
+                v.push(Row::new(r.label, Kind::Action, move |_| {
+                    let h = WIN.get();
+                    Q.with_borrow_mut(|q| q.clear()); // the list is the row's own section's rows again
+                    SEARCH_F.set(false);
+                    goto(h, s); // a change of section clears the focus and the scroll
+                    IN_SIDE.set(false);
+                    KEYS.set(true);
+                    FOCUS.set(Some(i)); // the found row, in view at once
+                    SCROLL.set(keep_visible(0, i, content_h(h)));
+                    InvalidateRect(h, null(), 0);
+                })
+                .hint(name));
+            }
+        }
+    }
+    if v.is_empty() {
+        v.push(head(t!("Ничего не найдено", "Nothing found", ja: "見つかりません", pt: "Nada encontrado", zh: "未找到任何设置", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何設定", ko: "결과가 없습니다")));
+    }
+    v
+}
+
 thread_local! {
     static WIN: Cell<HWND> = const { Cell::new(null_mut()) };
     static SEC: Cell<usize> = const { Cell::new(0) };
@@ -83,6 +125,8 @@ thread_local! {
     static HOVER: Cell<Option<Hit>> = const { Cell::new(None) };
     static SCROLL: Cell<i32> = const { Cell::new(0) }; // logical px
     static ARMED: Cell<bool> = const { Cell::new(false) }; // a confirm row was clicked once
+    static Q: RefCell<String> = const { RefCell::new(String::new()) }; // what is typed to find a setting
+    static SEARCH_F: Cell<bool> = const { Cell::new(false) }; // the search field holds the keyboard (its caret shows)
     static HITS: RefCell<Vec<(RECT, Hit)>> = const { RefCell::new(Vec::new()) }; // what the last paint drew where
 }
 
@@ -91,7 +135,7 @@ fn title() -> &'static str {
 }
 
 /// (glyph, name, what it holds) of each section, in order.
-fn sections() -> [(&'static str, &'static str, &'static str); 9] {
+fn sections() -> [(&'static str, &'static str, &'static str); 10] {
     [
         ("\u{E790}", t!("Тема и цвета", "Theme and colors", ja: "テーマと色", pt: "Tema e cores", zh: "主题与颜色", es: "Tema y colores", de: "Design und Farben", fr: "Thème et couleurs", tr: "Tema ve renkler", tw: "佈景主題與色彩", ko: "테마 및 색상"), t!("Готовый вид панели и окон и ваши цвета поверх него", "A ready-made look for the bar and windows, and your colors on top", ja: "バーとウィンドウのできあいの外観と、その上に適用する色", pt: "Uma aparência pronta para a barra e as janelas, e suas cores por cima", zh: "任务栏和窗口的现成外观，以及在其上的自定义颜色", es: "Un aspecto listo para la barra y las ventanas, y tus colores encima", de: "Ein fertiges Aussehen für Leiste und Fenster, darüber Ihre Farben", fr: "Une apparence prête à l’emploi pour la barre et les fenêtres, personnalisée avec vos couleurs", tr: "Çubuk ve pencereler için hazır görünüm; üstüne kendi renklerini ekle", tw: "工作列與視窗的現成外觀，以及套用在其上的自訂色彩", ko: "작업 표시줄과 창의 기본 모양 및 사용자 지정 색상")),
         ("\u{E8F1}", t!("Сохранённые виды", "Saved looks", ja: "保存した外観", pt: "Aparências salvas", zh: "已保存的外观", es: "Aspectos guardados", de: "Gespeicherte Designs", fr: "Apparences enregistrées", tr: "Kayıtlı görünümler", tw: "已儲存的外觀", ko: "저장된 모양"), t!("Свои наборы на любое настроение", "Your own looks for any mood", ja: "気分に合わせたオリジナルの外観", pt: "Suas próprias aparências para qualquer humor", zh: "随心保存自己的外观", es: "Tus propias apariencias para cada momento", de: "Eigene Designs für jede Stimmung", fr: "Vos apparences, selon vos envies", tr: "Her ruh hâline bir görünüm", tw: "依心情儲存自己的外觀", ko: "원하는 모양을 저장하고 다시 사용")),
@@ -102,6 +146,7 @@ fn sections() -> [(&'static str, &'static str, &'static str); 9] {
         ("\u{E722}", t!("Снимки экрана", "Screenshots"), t!("Клавиша, куда сохранять, формат и загрузка", "Hotkey, where to save, format and upload")),
         ("\u{E774}", t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言", es: "Idioma", de: "Sprache", fr: "Langue", tr: "Dil", tw: "語言", ko: "언어"), t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言", es: "El idioma de todos los programas de WinRust", de: "Die Sprache aller WinRust-Programme", fr: "Langue de tous les programmes WinRust", tr: "Tüm WinRust programlarının dili", tw: "所有 WinRust 程式的語言", ko: "모든 WinRust 프로그램의 언어")),
         ("\u{E777}", t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置", es: "Restablecer", de: "Zurücksetzen", fr: "Réinitialiser", tr: "Sıfırla", tw: "重設", ko: "초기화"), t!("Тема, цвета, панель. Сохранённые виды останутся", "Theme, colors, bar. Saved looks stay", ja: "テーマ、色、バー。保存した外観は残ります", pt: "Tema, cores, barra. As aparências salvas permanecem", zh: "主题、颜色、任务栏。已保存的外观保留", es: "Tema, colores, barra. Los aspectos guardados se conservan", de: "Design, Farben, Leiste. Gespeicherte Designs bleiben erhalten", fr: "Thème, couleurs et barre. Les apparences enregistrées sont conservées", tr: "Tema, renkler ve çubuk sıfırlanır. Kayıtlı görünümler kalır", tw: "佈景主題、色彩、工作列。已儲存的外觀會保留", ko: "테마, 색상, 작업 표시줄을 초기화합니다. 저장한 모양은 유지됩니다.")),
+        ("\u{E700}", t!("Меню панели", "Bar menu", ja: "バーのメニュー", pt: "Menu da barra", zh: "任务栏菜单", es: "Menú de la barra", de: "Leistenmenü", fr: "Menu de la barre", tr: "Çubuk menüsü", tw: "工作列選單", ko: "작업 표시줄 메뉴"), t!("Что открывает правый клик по панели, и в каком порядке", "What a right click on the bar opens, and in what order", ja: "バーを右クリックしたときの項目とその順序", pt: "O que um clique direito na barra abre, e em que ordem", zh: "右键点击任务栏打开的内容及其顺序", es: "Lo que abre un clic derecho en la barra, y en qué orden", de: "Was ein Rechtsklick auf die Leiste öffnet, und in welcher Reihenfolge", fr: "Ce qu'ouvre un clic droit sur la barre, et dans quel ordre", tr: "Çubuğa sağ tıklamanın açtığı şey ve sırası", tw: "右鍵點擊工作列會開啟的項目及其順序", ko: "작업 표시줄을 오른쪽 클릭했을 때 열리는 항목과 순서")),
     ]
 }
 
@@ -432,6 +477,11 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     second::invalidate();
                     relook(false);
                 }),
+                toggle(t!("Коррекция контраста значков", "Icon contrast correction", ja: "アイコンのコントラスト補正", pt: "Correção de contraste dos ícones", zh: "图标对比度校正", es: "Corrección de contraste de iconos", de: "Kontrastkorrektur für Symbole", fr: "Correction du contraste des icônes", tr: "Simge kontrast düzeltmesi", tw: "圖示對比度校正", ko: "아이콘 대비 보정"), crate::opt(Opt::NoIconContrast) == 0, || {
+                    flip(Opt::NoIconContrast);
+                    second::invalidate();
+                    relook(false);
+                }).hint(t!("Меняются только одноцветные значки", "Only single-colour icons are adjusted", ja: "単色のアイコンのみ調整します", pt: "Somente ícones de uma cor são ajustados", zh: "仅调整单色图标")),
                 choice(t!("Метка запущенной программы", "Running app mark", ja: "実行中のアプリの印", pt: "Marca de app em execução", zh: "运行中应用的标记"), &[
                     (0, t!("Полоска", "Pill", ja: "ピル", pt: "Pílula", zh: "短条").to_string()),
                     (1, t!("Точка", "Dot", ja: "ドット", pt: "Ponto", zh: "圆点").to_string()),
@@ -450,6 +500,13 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             if st::autohide() && !matches!(st::style(), Style::Dock | Style::Mac) {
                 rows.push(toggle(t!("Floating bar", "Floating bar", ja: "フローティングバー", pt: "Barra flutuante", zh: "悬浮任务栏", fr: "Barre flottante"), st::floating(), || {
                     st::set_floating(!st::floating());
+                    relook(true);
+                }));
+            }
+            // the floating dock works without auto-hide: windows keep the whole screen and the bar floats over them
+            if !matches!(st::style(), Style::Dock | Style::Mac) && st::side() == Side::Bottom {
+                rows.push(toggle(t!("Плавающий док: панель парит над окнами во весь экран", "Floating dock: the bar floats over full-screen windows", ja: "フローティングドック: 全画面ウィンドウの上にバーを浮かせる", pt: "Doca flutuante: a barra flutua sobre janelas em tela cheia", zh: "悬浮停靠栏：任务栏悬浮在占满全屏的窗口上方", es: "Dock flotante: la barra flota sobre ventanas a pantalla completa", fr: "Dock flottant : la barre flotte au-dessus des fenêtres plein écran", de: "Floating Dock: Leiste schwebt über bildfüllenden Fenstern", ko: "플로팅 도크: 전체 화면 창 위에 작업 표시줄이 떠 있음"), crate::opt(Opt::FloatDock) != 0, || {
+                    flip(Opt::FloatDock);
                     relook(true);
                 }));
             }
@@ -539,8 +596,12 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             }),
             toggle(t!("Панель каждого монитора: только его окна", "Each bar shows only its monitor's windows", ja: "各モニターのバーはそのモニターのウィンドウだけ", pt: "Cada barra mostra só as janelas do seu monitor", zh: "每个任务栏只显示本显示器的窗口", es: "Cada barra muestra solo las ventanas de su monitor", de: "Jede Leiste zeigt nur die Fenster ihres Monitors", fr: "Chaque barre affiche uniquement les fenêtres de son écran", tr: "Her çubuk yalnızca kendi ekranının pencerelerini gösterir", tw: "每個工作列僅顯示該顯示器的視窗", ko: "각 모니터의 작업 표시줄에 해당 모니터의 창만 표시"), crate::opt(Opt::OwnMonitor) != 0, || flip(Opt::OwnMonitor)),
             toggle(t!("Alt+Tab показывает окна только своего монитора", "Alt+Tab shows only the windows of its monitor", ja: "Alt+Tab はそのモニターのウィンドウだけを表示", pt: "Alt+Tab mostra só as janelas do próprio monitor", zh: "Alt+Tab 只显示本显示器上的窗口", es: "Alt+Tab muestra solo las ventanas de su monitor", de: "Alt+Tab zeigt nur die Fenster des eigenen Monitors", fr: "Alt+Tab affiche uniquement les fenêtres de l’écran concerné", tr: "Alt+Tab yalnızca bulunduğu ekranın pencerelerini gösterir", tw: "Alt+Tab 僅顯示目前顯示器的視窗", ko: "Alt+Tab에 현재 모니터의 창만 표시"), st::alttab_per_monitor(), || st::set_alttab_per_monitor(!st::alttab_per_monitor())),
-            toggle(t!("Клик по кнопке с несколькими окнами показывает превью", "Clicking a button with several windows shows previews", ja: "複数ウィンドウのボタンをクリックするとプレビュー", pt: "Clicar num botão com várias janelas mostra miniaturas", zh: "点击多窗口按钮时显示预览", es: "Hacer clic en un botón con varias ventanas muestra vistas previas", de: "Ein Klick auf eine Schaltfläche mit mehreren Fenstern zeigt Vorschauen", fr: "Cliquer sur un bouton associé à plusieurs fenêtres affiche leurs aperçus", tr: "Birden çok penceresi olan düğmeye tıklayınca önizlemeleri göster", tw: "按一下包含多個視窗的按鈕時顯示預覽", ko: "여러 창이 있는 단추를 클릭하면 미리 보기 표시"), crate::opt(Opt::ClickPreview) != 0, || flip(Opt::ClickPreview)).hint(if crate::opt(Opt::GroupClick) != 0 { t!("только в обычном режиме", "Default mode only", ja: "既定モードのみ", pt: "apenas no modo Padrão", zh: "仅默认模式生效", es: "solo en modo Por defecto", de: "nur im Standardmodus", fr: "mode Par défaut uniquement", tr: "yalnızca Varsayılan modda", tw: "僅預設模式生效", ko: "기본값 모드에서만") } else { "" }),
             choice(t!("Клик по группе окон", "Grouped icon click", ja: "グループアイコンのクリック", pt: "Clique em ícone agrupado", zh: "点击分组图标", es: "Clic en icono agrupado", de: "Klick auf Gruppensymbol", fr: "Clic sur icône groupée", tr: "Gruplanmış simge tıklaması", tw: "點擊群組圖示", ko: "그룹 아이콘 클릭"), &group_clicks, crate::opt(Opt::GroupClick), |v| crate::set_opt(Opt::GroupClick, v)),
+            choice(t!("Отмена перетаскивания", "Cancel a drag", ja: "ドラッグの取り消し", pt: "Cancelar um arrasto", zh: "取消拖拽", es: "Cancelar un arrastre", fr: "Annuler un glissement", tr: "Sürüklemeyi iptal et", tw: "取消拖曳", ko: "드래그 취소", de: "Ziehen abbrechen"), &[
+                (0, t!("Правой кнопкой", "Right button", ja: "右ボタン", pt: "Botão direito", zh: "右键", es: "Botón derecho", fr: "Bouton droit", tr: "Sağ tuş", tw: "滑鼠右鍵", ko: "오른쪽 버튼", de: "Rechte Maustaste").to_string()),
+                (1, t!("Средней кнопкой", "Middle button", ja: "中ボタン", pt: "Botão do meio", zh: "中键", es: "Botón central", fr: "Bouton du milieu", tr: "Orta tuş", tw: "滑鼠中鍵", ko: "가운데 버튼", de: "Mittlere Maustaste").to_string()),
+                (2, t!("Выключено", "Off", ja: "オフ", pt: "Desligado", zh: "关", es: "Apagado", fr: "Désactivé", tr: "Kapalı", tw: "關閉", ko: "끄기", de: "Aus").to_string()),
+            ], crate::opt(Opt::DragCancel), |v| crate::set_opt(Opt::DragCancel, v)).hint(t!("когда перетаскивание висит над панелью", "while something is dragged over the bar", ja: "バーの上に何かをドラッグしている間", pt: "enquanto algo é arrastado sobre a barra", zh: "当有东西拖到任务栏上时", de: "wenn etwas über die Leiste gezogen wird")),
             toggle(t!("«Завершить процесс» в меню значка", "End process in the app menu", ja: "アプリのメニューに「プロセスを終了」", pt: "Finalizar processo no menu do app", zh: "应用菜单中显示“结束进程”", es: "Finalizar proceso en el menú de la app", fr: "Terminer le processus dans le menu de l’application", ko: "앱 메뉴에 '프로세스 종료' 표시"), crate::opt(Opt::NoKill) == 0, || flip(Opt::NoKill)),
             toggle(t!("Крупные карточки Alt+Tab", "Large Alt+Tab cards", ja: "Alt+Tab のカードを大きく", pt: "Cartões grandes no Alt+Tab", zh: "Alt+Tab 大卡片", es: "Tarjetas de Alt+Tab grandes", de: "Große Alt+Tab-Karten", fr: "Grandes vignettes Alt+Tab", tr: "Büyük Alt+Tab kartları", tw: "大型 Alt+Tab 卡片", ko: "Alt+Tab 미리 보기 크게 표시"), crate::opt(Opt::BigAltTab) != 0, || flip(Opt::BigAltTab)),
             toggle(t!("Alt+Tab: выбор окна мышью при наведении", "Alt+Tab: hovering picks a window", ja: "Alt+Tab: ポインターを重ねて選択", pt: "Alt+Tab: passar o mouse seleciona", zh: "Alt+Tab：鼠标悬停即选中", es: "Alt+Tab: pasar el ratón elige una ventana", de: "Alt+Tab: Zeigen wählt ein Fenster aus", fr: "Alt+Tab : survolez pour sélectionner une fenêtre", tr: "Alt+Tab: üzerine gelince pencereyi seç", tw: "Alt+Tab：滑鼠懸停即選取視窗", ko: "Alt+Tab에서 마우스를 올려 창 선택"), crate::opt(Opt::NoAltHover) == 0, || flip(Opt::NoAltHover)),
@@ -584,6 +645,35 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             }));
             v
         }
+        9 => {
+            let order = crate::barmenu::order();
+            let n = order.len();
+            let op = i18n::style::bar_opacity();
+            let mut v = vec![head(t!("Элементы меню", "The menu's items", ja: "メニューの項目", pt: "Itens do menu", zh: "菜单项目", es: "Elementos del menú", de: "Menüeinträge", fr: "Éléments du menu", tr: "Menü öğeleri", tw: "選單項目", ko: "메뉴 항목")).hint(t!("✕ — убрать из меню, ↑↓ — передвинуть", "✕ — remove from the menu, ↑↓ — move it", ja: "✕ — メニューから外す、↑↓ — 移動", pt: "✕ — tira do menu, ↑↓ — move", zh: "✕ — 从菜单移除，↑↓ — 移动", es: "✕ — quita del menú, ↑↓ — mueve", de: "✕ — aus dem Menü entfernen, ↑↓ — verschieben", fr: "✕ — retire du menu, ↑↓ — déplace", tr: "✕ — menüden kaldır, ↑↓ — taşı", tw: "✕ — 從選單移除，↑↓ — 移動", ko: "✕ — 메뉴에서 제거, ↑↓ — 이동"))];
+            for i in crate::barmenu::CATALOG {
+                let hint = match order.iter().position(|&x| x == i) {
+                    Some(p) => tf!("В меню · место {} из {}", "In the menu · place {} of {}", ja: "メニュー · {} / {} 番目", pt: "No menu · lugar {} de {}", zh: "菜单中 · 第 {} / {} 位", es: "En el menú · lugar {} de {}", de: "Im Menü · Platz {} von {}", fr: "Dans le menu · place {} sur {}", tr: "Menüde · {} / {} sırada", tw: "選單中 · 第 {} / {} 位", ko: "메뉴 · {} / {}번째", p + 1, n),
+                    None => t!("Скрыто", "Hidden", ja: "非表示", pt: "Ocultado", zh: "已隐藏", es: "Oculto", de: "Ausgeblendet", fr: "Masqué", tr: "Gizli", tw: "已隱藏", ko: "숨김").to_string(),
+                };
+                v.push(Row::new(crate::fly::menus::bar_menu_label(i, op), Kind::Choice(vec!["✕".into(), "↑".into(), "↓".into()], None), move |chip| {
+                    let mut order = crate::barmenu::order();
+                    match chip {
+                        0 => order.retain(|&x| x != i),
+                        1 => {
+                            crate::barmenu::shifted(&mut order, i, true);
+                        }
+                        _ => {
+                            crate::barmenu::shifted(&mut order, i, false);
+                        }
+                    }
+                    crate::barmenu::save(&order);
+                }).hint(hint));
+            }
+            v.push(Row::new(t!("Порядок как в Windows 10", "The order as in Windows 10", ja: "Windows 10 と同じ順序", pt: "A ordem como no Windows 10", zh: "与 Windows 10 相同的顺序", es: "El orden como en Windows 10", de: "Die Reihenfolge wie in Windows 10", fr: "L'ordre comme dans Windows 10", tr: "Windows 10'daki gibi sıra", tw: "與 Windows 10 相同的順序", ko: "Windows 10과 같은 순서"), Kind::Action, |_| {
+                crate::barmenu::save(crate::barmenu::CATALOG.as_ref());
+            }));
+            v
+        }
         _ => vec![
             head(t!("По умолчанию", "Defaults", ja: "既定値", pt: "Padrões", zh: "默认值", es: "Valores predeterminados", de: "Standardwerte", fr: "Valeurs par défaut", tr: "Varsayılanlar", tw: "預設值", ko: "기본값")),
             Row {
@@ -593,6 +683,9 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, 0));
                     crate::set_power_shown(true);
                     crate::set_stick(false);
+                    _ = std::fs::remove_file(crate::barmenu::file()); // the menu's order and the lock go back to their own defaults too
+                    _ = std::fs::remove_file(crate::arrange::lock_file());
+                    crate::arrange::LOCK.store(0xFF, Relaxed);
                     second::set_enabled(true);
                     reset_shown();
                     relook(true);
@@ -706,12 +799,17 @@ unsafe fn goto(h: HWND, s: usize) {
     if s != SEC.get() {
         SEC.set(s); FOCUS.set(None); SCROLL.set(0); ARMED.set(false);
     }
+    if Q.with_borrow(|q| !q.is_empty()) {
+        Q.with_borrow_mut(|q| q.clear()); // a section picked while the search is on: its own rows come back
+        SEARCH_F.set(false);
+        SCROLL.set(0);
+    }
     InvalidateRect(h, null(), 0);
 }
 
 /// Runs row `i` (chip `opt` of a row of choices; a click beside the chips only puts the focus there) and shows the result.
 unsafe fn activate(h: HWND, i: usize, opt: Option<usize>) {
-    let Some(r) = rows(SEC.get()).into_iter().nth(i).filter(Row::live) else { return };
+    let Some(r) = current_rows().into_iter().nth(i).filter(Row::live) else { return };
     let armed = ARMED.replace(false);
     if r.confirm && !armed {
         ARMED.set(true);
@@ -727,15 +825,23 @@ unsafe fn activate(h: HWND, i: usize, opt: Option<usize>) {
 }
 
 unsafe fn key(h: HWND, vk: u16) {
-    let rs = rows(SEC.get());
+    let rs = current_rows();
     let live: Vec<bool> = rs.iter().map(Row::live).collect();
     let n = sections().len();
     FOCUS.set(FOCUS.get().filter(|&i| i < live.len())); // a deleted template took its row away
     KEYS.set(true);
     match vk {
         VK_ESCAPE => {
-            DestroyWindow(h);
-            return;
+            if Q.with_borrow(|q| !q.is_empty()) {
+                // the search goes first: Esc clears it, the next Esc closes the window
+                Q.with_borrow_mut(|q| q.clear());
+                SEARCH_F.set(false);
+                SCROLL.set(0);
+                FOCUS.set(None);
+            } else {
+                DestroyWindow(h);
+                return;
+            }
         }
         VK_TAB => IN_SIDE.set(!IN_SIDE.get()),
         VK_UP | VK_DOWN if IN_SIDE.get() => goto(h, if vk == VK_UP { SEC.get().saturating_sub(1) } else { (SEC.get() + 1).min(n - 1) }),
@@ -759,7 +865,13 @@ unsafe fn key(h: HWND, vk: u16) {
             _ if vk == VK_LEFT => IN_SIDE.set(true),
             _ => {}
         },
-        VK_RETURN | VK_SPACE if !IN_SIDE.get() => {
+        VK_RETURN if !IN_SIDE.get() => {
+            if let Some(i) = FOCUS.get() {
+                activate(h, i, None);
+            }
+        }
+        // Space switches too — unless it belongs to the search: typing there never runs a row
+        VK_SPACE if !IN_SIDE.get() && !SEARCH_F.get() && Q.with_borrow(|q| q.is_empty()) => {
             if let Some(i) = FOCUS.get() {
                 activate(h, i, None);
             }
@@ -837,14 +949,38 @@ unsafe fn paint(h: HWND) {
         hits.push((r, Hit::Side(i)));
     }
 
-    // the chosen section
+    // the settings search, at the foot of the section list: what is typed finds a setting in every section at once
+    let q = Q.with_borrow(|q| q.clone());
+    let sb = RECT { left: sc(10), top: ch - sc(46), right: sc(SIDE_W - 10), bottom: ch - sc(10) };
+    fill(dc, sb, if SEARCH_F.get() { mix(side, p.text, 0.10) } else if hov == Some(Hit::Search) { mix(side, p.text, 0.06) } else { mix(side, p.text, 0.045) }, rr(18));
+    SelectObject(dc, f_glyph);
+    text(dc, "\u{E721}", RECT { left: sb.left + sc(8), right: sb.left + sc(34), ..sb }, if SEARCH_F.get() { p.accent } else { p.dim }, DT_CENTER);
+    SelectObject(dc, f_body);
+    let tx = RECT { left: sb.left + sc(40), right: sb.right - sc(10), ..sb };
+    if q.is_empty() {
+        text(dc, t!("Найти настройку", "Find a setting", ja: "設定を検索", pt: "Localizar uma configuração", zh: "查找设置", es: "Buscar una configuración", de: "Einstellung suchen", fr: "Rechercher un paramètre", tr: "Bir ayar bul", tw: "尋找設定", ko: "설정 검색"), tx, p.dim, DT_LEFT);
+    } else {
+        text(dc, &q, tx, p.text, DT_LEFT);
+        if SEARCH_F.get() {
+            let qw = text_size(dc, f_body, &q).0.min(tx.right - tx.left - sc(8));
+            fill(dc, RECT { left: tx.left + qw + sc(1), top: tx.top + sc(7), right: tx.left + qw + sc(2), bottom: tx.bottom - sc(7) }, p.accent, 0);
+        }
+    }
+    hits.push((sb, Hit::Search));
+
+    // the chosen section (or, while the search has text, what it found)
     let (cl, crt) = (sc(SIDE_W + 28), cw - sc(28));
-    let (_, name, sub) = secs[SEC.get().min(secs.len() - 1)];
+    let (name, sub) = if q.is_empty() {
+        let (_, n, s) = secs[SEC.get().min(secs.len() - 1)];
+        (n, s)
+    } else {
+        (t!("Найдено в настройках", "Search results", ja: "検索結果", pt: "Resultados da busca", zh: "搜索结果", es: "Resultados de la búsqueda", de: "Suchergebnisse", fr: "Résultats de la recherche", tr: "Arama sonuçları", tw: "搜尋結果", ko: "검색 결과"), t!("Клик по строке открывает настройку в её разделе", "A click opens the setting in its section", ja: "クリックでその設定のセクションを開きます", pt: "Um clique abre a configuração em sua seção", zh: "点击后在对应分区中打开该设置", es: "Un clic abre la configuración en su sección", de: "Ein Klick öffnet die Einstellung in ihrem Bereich", fr: "Un clic ouvre le réglage dans sa section", tr: "Tıklama, ayarı kendi bölümünde açar", tw: "點擊後在其分區中開啟該設定", ko: "클릭하면 해당 설정의 섹션에서 엽니다"))
+    };
     SelectObject(dc, f_title);
     text(dc, name, RECT { left: cl, top: sc(14), right: crt, bottom: sc(48) }, p.text, DT_LEFT);
     SelectObject(dc, f_small);
     text(dc, sub, RECT { left: cl, top: sc(46), right: crt, bottom: sc(66) }, p.dim, DT_LEFT);
-    let rs = rows(SEC.get());
+    let rs = current_rows();
     let scroll = SCROLL.get().min(max_scroll(rs.len(), (ch as f32 / SCALE.get()) as i32));
     SCROLL.set(scroll);
     let saved = SaveDC(dc);
@@ -953,7 +1089,7 @@ unsafe fn paint(h: HWND) {
     }
     RestoreDC(dc, saved);
     let top = sc(TOP - 8); // rows scrolled under the title take no clicks
-    hits.retain(|(r, h)| matches!(h, Hit::Side(_)) || r.bottom > top);
+    hits.retain(|(r, h)| matches!(h, Hit::Side(_) | Hit::Search) || r.bottom > top);
     HITS.set(hits);
     BitBlt(wdc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
@@ -976,7 +1112,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_GETMINMAXINFO => {
             let mm = &mut *(lp as *mut MINMAXINFO);
-            mm.ptMinTrackSize = POINT { x: sc(620), y: sc(420) };
+            mm.ptMinTrackSize = POINT { x: sc(620), y: sc(480) }; // the section list and the search field under it
         }
         WM_MOUSEMOVE => {
             let mut te = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
@@ -994,19 +1130,29 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_LBUTTONDOWN => {
             KEYS.set(false);
             match hit(x, y) {
+                Some(Hit::Search) => {
+                    SEARCH_F.set(true); // the caret comes up: what is typed goes to the search
+                    IN_SIDE.set(false);
+                    InvalidateRect(h, null(), 0);
+                }
                 Some(Hit::Side(s)) => {
                     IN_SIDE.set(true);
                     goto(h, s);
                 }
                 Some(Hit::Row(i)) => {
+                    SEARCH_F.set(false);
                     IN_SIDE.set(false); FOCUS.set(Some(i));
                     activate(h, i, None);
                 }
                 Some(Hit::Chip(i, k)) => {
+                    SEARCH_F.set(false);
                     IN_SIDE.set(false); FOCUS.set(Some(i));
                     activate(h, i, Some(k));
                 }
-                None => {}
+                None => {
+                    SEARCH_F.set(false); // a click outside the field blurs it
+                    InvalidateRect(h, null(), 0);
+                }
             }
         }
         WM_MOUSEWHEEL => {
@@ -1015,10 +1161,30 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             HOVER.set(None);
             InvalidateRect(h, null(), 0);
         }
+        WM_CHAR => {
+            // the search takes what is typed wherever the keyboard sits: Backspace erases, Enter and Esc stay WM_KEYDOWN's
+            let c = wp as u32;
+            match c {
+                8 => {
+                    Q.with_borrow_mut(|q| { q.pop(); });
+                }
+                13 | 27 => {}
+                _ => if let Some(ch) = char::from_u32(c).filter(|_| c >= 32) {
+                    Q.with_borrow_mut(|q| if q.chars().count() < 64 { q.push(ch) });
+                }
+            }
+            SEARCH_F.set(true);
+            IN_SIDE.set(false);
+            FOCUS.set(None);
+            SCROLL.set(0);
+            InvalidateRect(h, null(), 0);
+        }
         WM_KEYDOWN => key(h, wp as u16),
         WM_DESTROY => {
             WIN.set(null_mut());
             HITS.set(Vec::new());
+            Q.with_borrow_mut(|q| q.clear()); // the next window opens on a section, not on the last search
+            SEARCH_F.set(false);
         }
         m if m == i18n::style::msg() => {
             i18n::style::reload(); // the bar's own window procedure may not have run yet
@@ -1069,6 +1235,16 @@ mod tests {
         assert!(pick(&v, 200, 60) == Some(Hit::Row(3)));
         assert!(pick(&v, 50, 60) == Some(Hit::Side(0)));
         assert!(pick(&v, 500, 500).is_none());
+    }
+
+    #[test]
+    fn the_search_answers_a_part_of_the_label_or_hint_and_ignores_blank_text() {
+        assert!(row_matches("Restart and shut down buttons", "", "shut"));
+        assert!(row_matches("Restart and shut down buttons", "", "RESTART"));
+        assert!(row_matches("Tile the open windows", "Ctrl+Alt+T", "ctrl"));
+        assert!(!row_matches("Tile the open windows", "Ctrl+Alt+T", "restart"));
+        assert!(!row_matches("Anything at all", "hint", "   "));
+        assert!(!row_matches("Anything at all", "", ""));
     }
 
     #[test]

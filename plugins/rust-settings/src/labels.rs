@@ -181,7 +181,11 @@ pub(super) unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
             }
         }
         (Op::Orient, _) if display::orientation() != Some(i as u32) && display::set_orientation(i as u32, false) => confirm(),
-        (Op::Scale, _) => drop(display::set_scale_index(i)),
+        (Op::Scale, _) => {
+            if display::set_scale_index(i) {
+                confirm();
+            }
+        }
         (Op::Monitor, _) => display::select_monitor(i),
         (Op::Look(id), _) => look::choose(id, i),
         (Op::UiLang, _) => {
@@ -233,7 +237,9 @@ pub(super) unsafe fn open_pick(hwnd: HWND, op: Op, row: usize) {
     let Some((items, cur)) = choices(op) else { return };
     let top = cur.unwrap_or(0).saturating_sub(PICK_MAX / 2).min(items.len().saturating_sub(PICK_MAX));
     APP.with_borrow_mut(|a| a.pick = Some(Pick { op, row, items, cur, hover: cur, top, t0: std::time::Instant::now() }));
-    unsafe { SetTimer(hwnd, 4, 15, None) }; // animation frames
+    if winrust_common::motion::enabled() {
+        unsafe { SetTimer(hwnd, 4, 15, None) }; // animation frames
+    }
 }
 
 /// Where the open list sits (device px), how many items show, and whether it opens downward from its row.
