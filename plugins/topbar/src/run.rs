@@ -162,15 +162,11 @@ pub(crate) fn run_dialog() {
 /// Win+R and the Start menu's "Run": rs-launcher's own Run mode when it runs (history, folder completion, the WinRust
 /// look), else the Windows box.
 pub(crate) unsafe fn run_box() {
-    let mut h: HWND = null_mut();
-    EnumWindows(Some(find_launcher), &mut h as *mut _ as LPARAM);
+    let h = launcher_window();
     if h.is_null() {
         return run_dialog();
     }
-    let mut pid = 0;
-    GetWindowThreadProcessId(h, &mut pid);
-    AllowSetForegroundWindow(pid); // the card must take the keyboard, or the typing goes to the window below
-    PostMessageW(h, WM_HOTKEY, 2, 0); // id 2: Run mode (1 is its Alt+Space)
+    show_launcher(h, LAUNCHER_RUN);
 }
 
 /// Win key on its own opens our Start. Runs on its own thread so a busy bar can never stall the system keyboard.
@@ -213,24 +209,20 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             }
         }
         // A three-finger touchpad tap set to "Search" (the default) is injected by Windows as Win+Ctrl+Shift+F22. Our hook skips
-        // injected keys below, so it opened Windows' own search and shell flyout over the bar. With rust-search running, the tap
-        // opens our search card as Win+S does; the F22 is swallowed and an E8 stands in for it, so Win's release opens no Start.
-        if k.vkCode == VK_F22 as u32 && k.flags & LLKHF_INJECTED != 0 {
-            let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
-            if touchpad_search_tap(held(VK_LWIN) || held(VK_RWIN), held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU)) {
-                let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
-                if !h.is_null() {
-                    if down0 {
-                        keybd_event(0xE8, 0, 0, 0);
-                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-                        let mut pid = 0;
-                        GetWindowThreadProcessId(h, &mut pid);
-                        AllowSetForegroundWindow(pid);
-                        PostMessageW(h, WM_HOTKEY, 1, 0); // id 1: search mode, like Win+S
-                    }
-                    return 1;
+        // injected keys below, so it opened Windows' own search and shell flyout over the bar. It opens ours instead: the search
+        // card as Win+S does when rust-search runs, else our Start and its search. The F22 is swallowed and an E8 marks Win as
+        // used, so Win's release opens no Start of its own.
+        if k.vkCode == VK_F22 as u32 && k.flags & LLKHF_INJECTED != 0 && touchpad_search_tap(held_mods(k)) {
+            if down0 {
+                keys(&[0xE8]);
+                let h = launcher_window();
+                if h.is_null() {
+                    PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
+                } else {
+                    show_launcher(h, LAUNCHER_SEARCH);
                 }
             }
+            return 1;
         }
         // 0xE8 means "Win was used"
         if k.vkCode == 0xE8 && down0 {
@@ -266,17 +258,13 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // capture either: PrtSc (when Windows is set to snip with it; otherwise it copies the screen by itself) does it here
             let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
             // the shortcuts are the configurable ones (rust-shortcuts); only the lock-free cached table is read here
-            let cur = (if held(VK_MENU) || k.flags & LLKHF_ALTDOWN != 0 { sc::MOD_ALT } else { 0 })
-                | (if held(VK_CONTROL) { sc::MOD_CONTROL } else { 0 })
-                | (if held(VK_SHIFT) { sc::MOD_SHIFT } else { 0 })
-                | (if held(VK_LWIN) || held(VK_RWIN) { sc::MOD_WIN } else { 0 });
+            let cur = held_mods(k);
             let is = |a: Action| sc::cached(a).matches(cur, k.vkCode);
             // a key between Win down and up: no Start menu on release (only when the shortcut has Win)
             let eat_win = || {
                 WIN_ALONE.store(false, Relaxed);
                 if cur & sc::MOD_WIN != 0 {
-                    keybd_event(0xE8, 0, 0, 0);
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    keys(&[0xE8]);
                 }
             };
             // the tiling shortcut (default Ctrl+Alt+T) runs the same action as the bar settings window, once per key press
@@ -306,8 +294,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     WIN_ALONE.store(false, Relaxed);
                     if cur & (sc::MOD_ALT | sc::MOD_WIN) != 0 {
                         // a key between Win/Alt down and up, so Windows does not open Start or the window's menu on release
-                        keybd_event(0xE8, 0, 0, 0);
-                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                        keys(&[0xE8]);
                     }
                     let wp = match capture {
                         crate::snip::Snip::Region => 0,
@@ -322,8 +309,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             if (0x31..=0x39).contains(&k.vkCode) && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
                 if down0 {
                     WIN_ALONE.store(false, Relaxed);
-                    keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    keys(&[0xE8]); // a key between Win down and up: no Start menu on release
                     PostMessageW(BAR.load(Relaxed) as HWND, WIN_NUM, k.vkCode as usize - 0x31, 0);
                 }
                 return 1;
@@ -350,8 +336,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             if (!system_switcher() || own_foreground()) && k.vkCode == VK_SPACE as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) {
                 if down0 {
                     WIN_ALONE.store(false, Relaxed);
-                    keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    keys(&[0xE8]); // a key between Win down and up: no Start menu on release
                     PostMessageW(BAR.load(Relaxed) as HWND, NEXT_LANG, held(VK_SHIFT) as usize, 0);
                 }
                 return 1;
@@ -389,14 +374,11 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             }
             // Win+S / Win+Q: our search card when it runs (rust-search switches Windows' own search off, so they opened nothing)
             if is(Action::SearchWinS) || matches_win_q_fallback(&sc::cached_table(), cur, k.vkCode) {
-                let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
+                let h = launcher_window();
                 if !h.is_null() {
                     if down0 {
                         eat_win();
-                        let mut pid = 0;
-                        GetWindowThreadProcessId(h, &mut pid);
-                        AllowSetForegroundWindow(pid);
-                        PostMessageW(h, WM_HOTKEY, 1, 0); // id 1: search mode, like its Alt+Space
+                        show_launcher(h, LAUNCHER_SEARCH);
                     }
                     return 1;
                 }
@@ -502,9 +484,18 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
     CallNextHookEx(null_mut(), n, w, l)
 }
 
+/// The modifiers held as the key `k` comes, as `sc::MOD_*` bits (Alt also from the key's own flag, set before Alt's state is).
+unsafe fn held_mods(k: &KBDLLHOOKSTRUCT) -> u32 {
+    let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+    (if held(VK_MENU) || k.flags & LLKHF_ALTDOWN != 0 { sc::MOD_ALT } else { 0 })
+        | (if held(VK_CONTROL) { sc::MOD_CONTROL } else { 0 })
+        | (if held(VK_SHIFT) { sc::MOD_SHIFT } else { 0 })
+        | (if held(VK_LWIN) || held(VK_RWIN) { sc::MOD_WIN } else { 0 })
+}
+
 /// The modifiers Windows holds around the F22 it injects for a three-finger tap set to "Search": exactly Win+Ctrl+Shift.
-fn touchpad_search_tap(win: bool, ctrl: bool, shift: bool, alt: bool) -> bool {
-    win && ctrl && shift && !alt
+fn touchpad_search_tap(mods: u32) -> bool {
+    mods == sc::MOD_WIN | sc::MOD_CONTROL | sc::MOD_SHIFT
 }
 
 fn match_window_mgmt_hook(table: &i18n::shortcuts::Table, cur: u32, vk: u32, explorer_up: bool) -> Option<(u32, usize, isize)> {
@@ -557,11 +548,12 @@ mod tests {
 
     #[test]
     fn touchpad_search_tap_is_win_ctrl_shift_only() {
-        assert!(touchpad_search_tap(true, true, true, false));
-        assert!(!touchpad_search_tap(true, true, true, true));
-        assert!(!touchpad_search_tap(false, true, true, false));
-        assert!(!touchpad_search_tap(true, false, true, false));
-        assert!(!touchpad_search_tap(true, true, false, false));
+        use super::sc::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+        assert!(touchpad_search_tap(MOD_WIN | MOD_CONTROL | MOD_SHIFT));
+        assert!(!touchpad_search_tap(MOD_WIN | MOD_CONTROL | MOD_SHIFT | MOD_ALT));
+        assert!(!touchpad_search_tap(MOD_CONTROL | MOD_SHIFT));
+        assert!(!touchpad_search_tap(MOD_WIN | MOD_SHIFT));
+        assert!(!touchpad_search_tap(MOD_WIN | MOD_CONTROL));
     }
 
     #[test]
