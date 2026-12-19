@@ -653,6 +653,8 @@ unsafe fn rows(s: usize) -> Vec<Row> {
         5 => {
             let shapes = [(0u32, t!("Остров (парит)", "Island (floating)", ja: "アイランド (浮遊)", pt: "Ilha (flutuante)", zh: "岛（悬浮）").to_string()), (1, t!("Вырез (у края)", "Notch (on the edge)", ja: "ノッチ (端に接する)", pt: "Entalhe (na borda)", zh: "刘海（贴边）").to_string())];
             let rests = [(0u32, t!("Тонкая черта", "A tiny line").to_string()), (1, t!("Ничего", "Nothing").to_string()), (2, t!("Часы", "The clock").to_string())];
+            let speeds = [(0u32, t!("Обычная", "Normal", fr: "Normale").to_string()), (1, t!("Быстрая", "Fast", fr: "Rapide").to_string()), (2, t!("Медленная", "Slow", fr: "Lente").to_string())];
+            let delays = [(0u32, t!("Обычная", "Normal", fr: "Normal").to_string()), (1, t!("Короткая", "Short", fr: "Court").to_string()), (2, t!("Длинная", "Long", fr: "Long").to_string())];
             vec![
                 head(t!("Остров", "Island", ja: "アイランド", pt: "Ilha", zh: "岛")),
                 toggle(t!("Показывать вверху экрана", "Show at the top of the screen", ja: "画面上部に表示", pt: "Mostrar no topo da tela", zh: "在屏幕顶部显示"), crate::opt(Opt::Island) != 0, || {
@@ -671,7 +673,17 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     flip(Opt::IslandQuiet);
                     island::update();
                 }),
-                Row::new(t!("Задержите указатель у верхнего края экрана, чтобы раскрыть; клик удерживает его на десять секунд, правый клик закрывает; над полноэкранным приложением его нет", "Rest the pointer on the top edge of the screen to open it; a click keeps it open for ten seconds, a right click closes it; it stays away over a full-screen app"), Kind::Note, |_| {}),
+                toggle(t!("Показывать процессор, память и сеть", "Show the processor, memory and network", fr: "Afficher le processeur, la mémoire et le réseau"), crate::opt(Opt::IslandStats) != 0, || {
+                    flip(Opt::IslandStats);
+                    island::update();
+                }),
+                choice(t!("Скорость анимации", "Animation speed", fr: "Vitesse d’animation"), &speeds, crate::opt(Opt::IslandSpeed), |v| crate::set_opt(Opt::IslandSpeed, v)),
+                choice(t!("Задержка перед раскрытием", "Delay before it opens", fr: "Délai avant l’ouverture"), &delays, crate::opt(Opt::IslandDelay), |v| crate::set_opt(Opt::IslandDelay, v)),
+                toggle(t!("Показывать и над полноэкранными приложениями", "Show over full-screen apps too", fr: "Afficher aussi par-dessus les applications en plein écran"), crate::opt(Opt::IslandFullscreen) != 0, || {
+                    flip(Opt::IslandFullscreen);
+                    island::update();
+                }),
+                Row::new(t!("Задержите указатель у верхнего края экрана, чтобы раскрыть; клик удерживает его на десять секунд, правый клик закрывает", "Rest the pointer on the top edge of the screen to open it; a click keeps it open for ten seconds, a right click closes it"), Kind::Note, |_| {}),
             ]
         }
         6 => shot_rows(),
