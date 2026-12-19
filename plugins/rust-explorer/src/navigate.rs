@@ -148,10 +148,12 @@ pub(super) fn col(list: HWND, i: i32, text: &str, width: i32, right: bool) {
     put(list, LVM_INSERTCOLUMNW, i as usize, &c as *const _ as isize);
 }
 
-/// Opens a new tab on the current folder.
-pub(super) fn tab_new() {
-    let tab = ST.with_borrow_mut(|st| { st.tabs.push(st.dir.clone()); st.active = st.tabs.len() - 1; st.tab });
-    tab_text(tab, 0, "", true);
+/// Opens a new tab on This PC, like Explorer's Ctrl+T (a tab that copied the current folder was confusing).
+/// `h` is the main window: loading with the chrome handle mis-lays the list out (#rework).
+pub(super) fn tab_new(h: HWND) {
+    ST.with_borrow_mut(|st| { st.tabs.push(PathBuf::from(THIS_PC)); st.active = st.tabs.len() - 1; });
+    tab_text(ST.with_borrow(|st| st.tab), 0, "", true);
+    load(h, PathBuf::from(THIS_PC));
 }
 
 /// Opens `dir` in a new tab, staying on the current one (middle click on a folder row).
