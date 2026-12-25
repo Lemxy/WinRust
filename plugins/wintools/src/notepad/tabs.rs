@@ -44,7 +44,7 @@ pub(super) fn may_discard() -> bool {
     if !modified(edit()) {
         return true;
     }
-    let ask = tf!("Сохранить изменения в «{}»?", "Save changes to '{}'?", tw: "要儲存對「{}」所做的變更嗎？", uk: "Зберегти зміни в «{}»?", es: "¿Guardar los cambios en «{}»?", name(&doc()));
+    let ask = tf!("Сохранить изменения в «{}»?", "Save changes to '{}'?", ar: "هل تريد حفظ التغييرات على \"{}\"؟", tw: "要儲存對「{}」所做的變更嗎？", uk: "Зберегти зміни в «{}»?", es: "¿Guardar los cambios en «{}»?", name(&doc()));
     match msg_box(main_h(), &ask, MB_YESNOCANCEL | MB_ICONQUESTION) {
         IDYES => save(false),
         IDNO => true,
@@ -125,7 +125,7 @@ pub(super) fn save(ask: bool) -> bool {
                             let norm = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
                             compare_view(main, &name(&d), &norm(&old), &norm(&text(d.edit as HWND)));
                         } else {
-                            info(main, &tf!("{}: это не текстовый файл", "{}: not a text file", tw: "{}: 這不是文字檔案", uk: "{}: це не текстовий файл", es: "{}: no es un archivo de texto", name(&d)));
+                            info(main, &tf!("{}: это не текстовый файл", "{}: not a text file", ar: "{}: ليس ملفًا نصيًا", tw: "{}: 這不是文字檔案", uk: "{}: це не текстовий файл", es: "{}: no es un archivo de texto", name(&d)));
                         }
                         return false;
                     }
@@ -146,7 +146,7 @@ pub(super) fn save(ask: bool) -> bool {
     let bytes = match encode(&s, d.enc) {
         Some(b) => b,
         None => {
-            if !confirm(main, t!("Часть символов не помещается в кодировку ANSI. Сохранить в UTF-8?", "Some characters do not fit the ANSI code page. Save as UTF-8?", tw: "部分字元無法以 ANSI 編碼儲存。要改存為 UTF-8 嗎？", uk: "Частина символів не вміщується в кодування ANSI. Зберегти в UTF-8?", es: "Algunos caracteres no caben en la página de códigos ANSI. ¿Guardar como UTF-8?")) {
+            if !confirm(main, t!("Часть символов не помещается в кодировку ANSI. Сохранить в UTF-8?", "Some characters do not fit the ANSI code page. Save as UTF-8?", ar: "بعض الأحرف لا تتناسب مع صفحة الرموز ANSI. هل تريد الحفظ باسم UTF-8؟", tw: "部分字元無法以 ANSI 編碼儲存。要改存為 UTF-8 嗎？", uk: "Частина символів не вміщується в кодування ANSI. Зберегти в UTF-8?", es: "Algunos caracteres no caben en la página de códigos ANSI. ¿Guardar como UTF-8?")) {
                 return false;
             }
             d.enc = Enc::Utf8;
@@ -250,15 +250,15 @@ pub(super) fn open(p: PathBuf) {
     let Some((s, enc)) = decode(&bytes) else {
         if let Some(preview) = nul_preview(&bytes) {
             let file = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
-            let title = tf!("Только чтение (␀ = NUL) - {file}", "Read-only preview (␀ = NUL) - {file}", tw: "唯讀預覽（␀ = NUL） - {file}", uk: "Лише читання (␀ = NUL) - {file}", es: "Vista previa de solo lectura (␀ = NUL) - {file}");
+            let title = tf!("Только чтение (␀ = NUL) - {file}", "Read-only preview (␀ = NUL) - {file}", ar: "معاينة للقراءة فقط (␀ = NUL) - {file}", tw: "唯讀預覽（␀ = NUL） - {file}", uk: "Лише читання (␀ = NUL) - {file}", es: "Vista previa de solo lectura (␀ = NUL) - {file}");
             return read_only_view(main, &title, &preview);
         }
         if let Some(preview) = bad_bytes_preview(&bytes) {
             let file = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
-            let title = tf!("Только чтение (\u{FFFD} = неизвестный символ) - {file}", "Read-only preview (\u{FFFD} = unknown character) - {file}", tw: "唯讀預覽（\u{FFFD} = 未知字元） - {file}", uk: "Лише читання (\u{FFFD} = невідомий символ) - {file}", es: "Vista previa de solo lectura (\u{FFFD} = carácter desconocido) - {file}");
+            let title = tf!("Только чтение (\u{FFFD} = неизвестный символ) - {file}", "Read-only preview (\u{FFFD} = unknown character) - {file}", ar: "معاينة للقراءة فقط (� = حرف غير معروف) - {file}", tw: "唯讀預覽（\u{FFFD} = 未知字元） - {file}", uk: "Лише читання (\u{FFFD} = невідомий символ) - {file}", es: "Vista previa de solo lectura (\u{FFFD} = carácter desconocido) - {file}");
             return read_only_view(main, &title, &preview);
         }
-        return info(main, &tf!("{}: это не текстовый файл", "{}: not a text file", tw: "{}: 這不是文字檔案", uk: "{}: це не текстовий файл", es: "{}: no es un archivo de texto", p.display()));
+        return info(main, &tf!("{}: это не текстовый файл", "{}: not a text file", ar: "{}: ليس ملفًا نصيًا", tw: "{}: 這不是文字檔案", uk: "{}: це не текстовий файл", es: "{}: no es un archivo de texto", p.display()));
     };
     let d = doc();
     if d.path.is_some() || modified(d.edit as HWND) || !text(d.edit as HWND).is_empty() {

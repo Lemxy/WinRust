@@ -44,52 +44,52 @@ pub(crate) fn close_view() { VIEW.set(if VIEW.get() == TopbarView::BarMenu { Top
 fn island_pill() -> (bool, &'static str) {
     if read_opt("topbar-island.txt") != 0 {
         if read_opt("topbar-island-notch.txt") != 0 {
-            (true, t!("Вырез", "Notch", zh: "刘海", tw: "瀏海", es: "Muesca", ja: "ノッチ", pt: "Entalhe", uk: "Виріз"))
+            (true, t!("Вырез", "Notch", ar: "الشق", zh: "刘海", tw: "瀏海", es: "Muesca", ja: "ノッチ", pt: "Entalhe", uk: "Виріз"))
         } else {
-            (true, t!("Остров", "Floating", zh: "悬浮", tw: "懸浮", es: "Flotante", ja: "フロート", pt: "Flutuante", uk: "Острів"))
+            (true, t!("Остров", "Floating", ar: "جزيرة", zh: "悬浮", tw: "懸浮", es: "Flotante", ja: "フロート", pt: "Flutuante", uk: "Острів"))
         }
     } else {
-        (false, t!("Выкл.", "Off", zh: "已关闭", tw: "已關閉", es: "Desactivada", ja: "オフ", pt: "Desativada", uk: "Вимк."))
+        (false, t!("Выкл.", "Off", ar: "إيقاف", zh: "已关闭", tw: "已關閉", es: "Desactivada", ja: "オフ", pt: "Desativada", uk: "Вимк."))
     }
 }
 
 fn card_meta(v: TopbarView) -> (&'static str, u32, String, String) {
     match v {
         TopbarView::Taskbar => ("\u{E90E}", rgb(10, 132, 255),
-            t!("Панель задач", "Taskbar", ja: "タスクバー", pt: "Barra de tarefas", zh: "任务栏", es: "Barra de tareas", tw: "工作列", uk: "Панель завдань").into(),
-            t!("Положение, скрытие, размер, прозрачность, макет и Пуск.", "Position, auto-hide, size, opacity, layout and Start button.", zh: "位置、自动隐藏、大小、不透明度、布局与开始按钮。", tw: "位置、自動隱藏、大小、不透明度、配置與開始按鈕。", es: "Posición, ocultar, tamaño, opacidad, diseño e Inicio.", ja: "位置・自動非表示・サイズ・不透明度・配置・スタート。", pt: "Posição, ocultar, tamanho, opacidade, layout e Iniciar.", uk: "Положення, приховування, розмір, прозорість, макет і Пуск.").into()),
+            t!("Панель задач", "Taskbar", ar: "شريط المهام", ja: "タスクバー", pt: "Barra de tarefas", zh: "任务栏", es: "Barra de tareas", tw: "工作列", uk: "Панель завдань").into(),
+            t!("Положение, скрытие, размер, прозрачность, макет и Пуск.", "Position, auto-hide, size, opacity, layout and Start button.", ar: "الموضع والإخفاء التلقائي والحجم والشفافية والتخطيط وزر ابدأ.", zh: "位置、自动隐藏、大小、不透明度、布局与开始按钮。", tw: "位置、自動隱藏、大小、不透明度、配置與開始按鈕。", es: "Posición, ocultar, tamaño, opacidad, diseño e Inicio.", ja: "位置・自動非表示・サイズ・不透明度・配置・スタート。", pt: "Posição, ocultar, tamanho, opacidade, layout e Iniciar.", uk: "Положення, приховування, розмір, прозорість, макет і Пуск.").into()),
         TopbarView::Island => ("", rgb(191, 90, 242),
-            t!("Динамический остров", "Dynamic Island", ja: "ダイナミック アイランド", pt: "Ilha dinâmica", zh: "灵动岛", es: "Isla dinámica", tw: "動態島", uk: "Динамічний острів").into(),
-            t!("Форма, вид в покое, уведомления, показатели и анимация.", "Shape, resting look, alerts, stats and animation.", zh: "形状、空闲外观、提醒、状态统计与动画。", tw: "形狀、閒置外觀、提醒、系統狀態與動畫。", es: "Forma, reposo, avisos, estadísticas y animación.", ja: "形状・待機時・通知・統計・アニメーション。", pt: "Forma, repouso, alertas, estatísticas e animação.", uk: "Форма, вигляд у спокої, сповіщення, показники й анімація.").into()),
+            t!("Динамический остров", "Dynamic Island", ar: "الجزيرة الديناميكية", ja: "ダイナミック アイランド", pt: "Ilha dinâmica", zh: "灵动岛", es: "Isla dinámica", tw: "動態島", uk: "Динамічний острів").into(),
+            t!("Форма, вид в покое, уведомления, показатели и анимация.", "Shape, resting look, alerts, stats and animation.", ar: "الشكل والمظهر في وضع السكون والتنبيهات والإحصاءات والحركة.", zh: "形状、空闲外观、提醒、状态统计与动画。", tw: "形狀、閒置外觀、提醒、系統狀態與動畫。", es: "Forma, reposo, avisos, estadísticas y animación.", ja: "形状・待機時・通知・統計・アニメーション。", pt: "Forma, repouso, alertas, estatísticas e animação.", uk: "Форма, вигляд у спокої, сповіщення, показники й анімація.").into()),
         TopbarView::Position => ("\u{E740}", rgb(50, 173, 230),
-            t!("Положение и размер", "Position & size", ja: "位置とサイズ", pt: "Posição e tamanho", zh: "位置与大小", es: "Posición y tamaño", tw: "位置與大小", uk: "Положення та розмір").into(),
-            t!("Значки, отступы, индикатор, шрифт и плавающий док.", "Icon sizes, spacing, running mark, text and floating dock.", zh: "图标大小、间距、运行标记、文字与悬浮停靠栏。", tw: "圖示大小、間距、執行標記、文字與浮動 Dock。", es: "Iconos, espaciado, marca activa, texto y dock flotante.", ja: "アイコン・間隔・実行マーク・文字・フローティングドック。", pt: "Ícones, espaçamento, marca, texto e dock flutuante.", uk: "Значки, відступи, індикатор, шрифт і плавучий док.").into()),
+            t!("Положение и размер", "Position & size", ar: "الموضع والحجم", ja: "位置とサイズ", pt: "Posição e tamanho", zh: "位置与大小", es: "Posición y tamaño", tw: "位置與大小", uk: "Положення та розмір").into(),
+            t!("Значки, отступы, индикатор, шрифт и плавающий док.", "Icon sizes, spacing, running mark, text and floating dock.", ar: "أحجام الأيقونات والتباعد ومؤشر التشغيل والنص والشريط العائم.", zh: "图标大小、间距、运行标记、文字与悬浮停靠栏。", tw: "圖示大小、間距、執行標記、文字與浮動 Dock。", es: "Iconos, espaciado, marca activa, texto y dock flotante.", ja: "アイコン・間隔・実行マーク・文字・フローティングドック。", pt: "Ícones, espaçamento, marca, texto e dock flutuante.", uk: "Значки, відступи, індикатор, шрифт і плавучий док.").into()),
         TopbarView::Buttons => ("\u{E8A9}", rgb(255, 159, 10),
-            t!("Кнопки и виджеты", "Buttons & widgets", ja: "ボタンとウィジェット", pt: "Botões e widgets", zh: "按钮与小组件", es: "Botones y widgets", tw: "按鈕與小工具", uk: "Кнопки та віджети").into(),
-            t!("Поиск, макет Пуска, питание, трей и CPU/RAM.", "Search, Start layout, power buttons, tray and CPU/RAM.", zh: "搜索、开始菜单布局、电源、托盘与 CPU/RAM。", tw: "搜尋、開始功能表配置、電源、系統匣與 CPU/RAM。", es: "Buscar, diseño de Inicio, energía, bandeja y CPU/RAM.", ja: "検索・スタート配置・電源・トレイ・CPU/RAM。", pt: "Busca, layout do Iniciar, energia, bandeja e CPU/RAM.", uk: "Пошук, макет Пуску, живлення, трей і CPU/RAM.").into()),
+            t!("Кнопки и виджеты", "Buttons & widgets", ar: "الأزرار والأدوات المصغّرة", ja: "ボタンとウィジェット", pt: "Botões e widgets", zh: "按钮与小组件", es: "Botones y widgets", tw: "按鈕與小工具", uk: "Кнопки та віджети").into(),
+            t!("Поиск, макет Пуска, питание, трей и CPU/RAM.", "Search, Start layout, power buttons, tray and CPU/RAM.", ar: "البحث وتخطيط ابدأ وأزرار الطاقة ومنطقة الإعلام والمعالج والذاكرة.", zh: "搜索、开始菜单布局、电源、托盘与 CPU/RAM。", tw: "搜尋、開始功能表配置、電源、系統匣與 CPU/RAM。", es: "Buscar, diseño de Inicio, energía, bandeja y CPU/RAM.", ja: "検索・スタート配置・電源・トレイ・CPU/RAM。", pt: "Busca, layout do Iniciar, energia, bandeja e CPU/RAM.", uk: "Пошук, макет Пуску, живлення, трей і CPU/RAM.").into()),
         TopbarView::Windows => ("\u{E7F4}", rgb(88, 86, 214),
-            t!("Окна и уведомления", "Windows & alerts", ja: "ウィンドウと通知", pt: "Janelas e alertas", zh: "窗口与通知", es: "Ventanas y avisos", tw: "視窗與通知", uk: "Вікна та сповіщення").into(),
-            t!("Мониторы, превью, колесо мыши, Alt+Tab и уведомления.", "Monitors, previews, wheel, Alt+Tab and notifications.", zh: "多显示器、预览、滚轮、Alt+Tab 与通知。", tw: "多顯示器、預覽、滾輪、Alt+Tab 與通知。", es: "Monitores, vistas previas, rueda, Alt+Tab y avisos.", ja: "モニター・プレビュー・ホイール・Alt+Tab・通知。", pt: "Monitores, prévias, roda, Alt+Tab e notificações.", uk: "Монітори, прев’ю, коліщатко, Alt+Tab і сповіщення.").into()),
+            t!("Окна и уведомления", "Windows & alerts", ar: "Windows والإخطارات", ja: "ウィンドウと通知", pt: "Janelas e alertas", zh: "窗口与通知", es: "Ventanas y avisos", tw: "視窗與通知", uk: "Вікна та сповіщення").into(),
+            t!("Мониторы, превью, колесо мыши, Alt+Tab и уведомления.", "Monitors, previews, wheel, Alt+Tab and notifications.", ar: "الشاشات والمعاينات وعجلة الفأرة وAlt+Tab والإشعارات.", zh: "多显示器、预览、滚轮、Alt+Tab 与通知。", tw: "多顯示器、預覽、滾輪、Alt+Tab 與通知。", es: "Monitores, vistas previas, rueda, Alt+Tab y avisos.", ja: "モニター・プレビュー・ホイール・Alt+Tab・通知。", pt: "Monitores, prévias, roda, Alt+Tab e notificações.", uk: "Монітори, прев’ю, коліщатко, Alt+Tab і сповіщення.").into()),
         TopbarView::Shots => ("\u{E722}", rgb(255, 55, 95),
-            t!("Снимки экрана", "Screenshots", ja: "スクリーンショット", pt: "Capturas de tela", zh: "截图与录屏", es: "Capturas", tw: "螢幕擷取", uk: "Знімки екрана").into(),
-            t!("PrtSc, лупа, формат, запись звука и загрузка.", "PrtSc hotkey, magnifier, format, sound recording and upload.", zh: "PrtSc 快捷键、放大镜、格式、录音与上传。", tw: "PrtSc 快速鍵、放大鏡、格式、錄音與上傳。", es: "PrtSc, lupa, formato, grabación de audio y subida.", ja: "PrtSc・拡大鏡・形式・録音・アップロード。", pt: "PrtSc, lupa, formato, gravação de áudio e envio.", uk: "PrtSc, лупа, формат, запис звуку й завантаження.").into()),
+            t!("Снимки экрана", "Screenshots", ar: "لقطات الشاشة من", ja: "スクリーンショット", pt: "Capturas de tela", zh: "截图与录屏", es: "Capturas", tw: "螢幕擷取", uk: "Знімки екрана").into(),
+            t!("PrtSc, лупа, формат, запись звука и загрузка.", "PrtSc hotkey, magnifier, format, sound recording and upload.", ar: "اختصار PrtSc والعدسة المكبرة والتنسيق وتسجيل الصوت والرفع.", zh: "PrtSc 快捷键、放大镜、格式、录音与上传。", tw: "PrtSc 快速鍵、放大鏡、格式、錄音與上傳。", es: "PrtSc, lupa, formato, grabación de audio y subida.", ja: "PrtSc・拡大鏡・形式・録音・アップロード。", pt: "PrtSc, lupa, formato, gravação de áudio e envio.", uk: "PrtSc, лупа, формат, запис звуку й завантаження.").into()),
         TopbarView::Clock => ("\u{E823}", rgb(48, 209, 88),
-            t!("Часы", "Clock", ja: "時計", pt: "Relógio", zh: "时钟", es: "Reloj", tw: "時鐘", uk: "Годинник").into(),
-            t!("Время 12/24 ч, дата, секунды, день и номер недели.", "12/24 h time, date format, seconds, weekday and week.", zh: "12/24 小时制、日期格式、秒数、星期与周数。", tw: "12/24 小時制、日期格式、秒數、星期與週數。", es: "Hora 12/24 h, fecha, segundos, día y semana.", ja: "12/24時間・日付・秒・曜日・週番号。", pt: "Hora 12/24 h, data, segundos, dia e semana.", uk: "Час 12/24 год, дата, секунди, день і номер тижня.").into()),
+            t!("Часы", "Clock", ar: "ساعة", ja: "時計", pt: "Relógio", zh: "时钟", es: "Reloj", tw: "時鐘", uk: "Годинник").into(),
+            t!("Время 12/24 ч, дата, секунды, день и номер недели.", "12/24 h time, date format, seconds, weekday and week.", ar: "الوقت 12/24 ساعة وتنسيق التاريخ والثواني ويوم الأسبوع ورقم الأسبوع.", zh: "12/24 小时制、日期格式、秒数、星期与周数。", tw: "12/24 小時制、日期格式、秒數、星期與週數。", es: "Hora 12/24 h, fecha, segundos, día y semana.", ja: "12/24時間・日付・秒・曜日・週番号。", pt: "Hora 12/24 h, data, segundos, dia e semana.", uk: "Час 12/24 год, дата, секунди, день і номер тижня.").into()),
         _ => ("\u{E771}", rgb(48, 176, 199),
-            t!("Тема и редакторы", "Theme & editors", ja: "テーマと編集", pt: "Tema e editores", zh: "主题与编辑器", es: "Tema y editores", tw: "佈景主題與編輯器", uk: "Тема й редактори").into(),
-            t!("Цвета, затемнение, виды, меню, клавиши и сброс.", "Colors, dimming, looks, bar menu, hotkeys and reset.", zh: "颜色、变暗、外观、菜单、快捷键与重置。", tw: "色彩、變暗、外觀、選單、快速鍵與重設。", es: "Colores, atenuación, aspectos, menú, atajos y reinicio.", ja: "色・減光・外観・メニュー・キー・リセット。", pt: "Cores, escurecimento, visuais, menu, atalhos e reset.", uk: "Кольори, затемнення, вигляди, меню, клавіші й скидання.").into()),
+            t!("Тема и редакторы", "Theme & editors", ar: "السمة وأدوات التحرير", ja: "テーマと編集", pt: "Tema e editores", zh: "主题与编辑器", es: "Tema y editores", tw: "佈景主題與編輯器", uk: "Тема й редактори").into(),
+            t!("Цвета, затемнение, виды, меню, клавиши и сброс.", "Colors, dimming, looks, bar menu, hotkeys and reset.", ar: "الألوان والتعتيم والمظاهر وقائمة الشريط والاختصارات وإعادة الضبط.", zh: "颜色、变暗、外观、菜单、快捷键与重置。", tw: "色彩、變暗、外觀、選單、快速鍵與重設。", es: "Colores, atenuación, aspectos, menú, atajos y reinicio.", ja: "色・減光・外観・メニュー・キー・リセット。", pt: "Cores, escurecimento, visuais, menu, atalhos e reset.", uk: "Кольори, затемнення, вигляди, меню, клавіші й скидання.").into()),
     }
 }
 
 pub(crate) fn subtitle() -> &'static str {
-    t!("Настройте панель задач, остров, кнопки, снимки и часы.", "Configure the taskbar, Dynamic Island, buttons, screenshots and clock.", zh: "配置任务栏、灵动岛、按钮、截图与时钟。", tw: "設定工作列、動態島、按鈕、螢幕擷取與時鐘。", es: "Configura la barra, Isla dinámica, botones, capturas y reloj.", ja: "タスクバー・アイランド・ボタン・スクリーンショット・時計を設定します。", pt: "Configure a barra, Ilha dinâmica, botões, capturas e relógio.", uk: "Налаштуйте панель, острів, кнопки, знімки й годинник.")
+    t!("Настройте панель задач, остров, кнопки, снимки и часы.", "Configure the taskbar, Dynamic Island, buttons, screenshots and clock.", ar: "اضبط شريط المهام والجزيرة الديناميكية والأزرار ولقطات الشاشة والساعة.", zh: "配置任务栏、灵动岛、按钮、截图与时钟。", tw: "設定工作列、動態島、按鈕、螢幕擷取與時鐘。", es: "Configura la barra, Isla dinámica, botones, capturas y reloj.", ja: "タスクバー・アイランド・ボタン・スクリーンショット・時計を設定します。", pt: "Configure a barra, Ilha dinâmica, botões, capturas e relógio.", uk: "Налаштуйте панель, острів, кнопки, знімки й годинник.")
 }
 
 pub(crate) fn page_title() -> String {
     match VIEW.get() {
         TopbarView::Home => String::new(),
-        TopbarView::BarMenu => t!("Меню панели", "Bar menu", zh: "任务栏菜单", tw: "工作列選單", es: "Menú de la barra", ja: "バーメニュー", pt: "Menu da barra", uk: "Меню панелі").into(),
+        TopbarView::BarMenu => t!("Меню панели", "Bar menu", ar: "قائمة شريط", zh: "任务栏菜单", tw: "工作列選單", es: "Menú de la barra", ja: "バーメニュー", pt: "Menu da barra", uk: "Меню панелі").into(),
         v => card_meta(v).2,
     }
 }
