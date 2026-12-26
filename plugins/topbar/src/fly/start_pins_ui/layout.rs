@@ -20,7 +20,7 @@ pub(super) fn all_grid() -> bool {
 
 pub(in crate::fly) fn visible_pin_count(query_empty: bool) -> usize {
     let pin_count = if query_empty { lock_pins().items.len() } else { 0 };
-    crate::start_pins::visible_pin_count(crate::opt(crate::Opt::NoStartPins), query_empty, pin_count)
+    crate::start_pins::visible_pin_count_for(crate::opt(crate::Opt::NoStartPins), crate::opt(crate::Opt::StartPinnedOnly), query_empty, pin_count)
 }
 
 /// Apps listed under an expanded Start folder shift right by half a Start list icon, so the folder reads as their parent.
@@ -40,19 +40,29 @@ pub(super) fn recent_horizontal(cur: usize, first: usize, size: usize, right: bo
     if right { (cur + 1).min(first + size - 1) } else { cur.saturating_sub(1).max(first) }
 }
 
-/// Unified vertical layout for Start's single scrollable page in logical px relative to `list_y()`.
-pub(in crate::fly) fn start_layout(w: i32) -> StartLayout {
-    let query_empty = QUERY.with_borrow(|q| q.is_empty());
-    let grid_all = all_grid();
-    let pin_count = visible_pin_count(query_empty);
-    let f = filtered();
-    let recent_count = SEG.get().n;
-    let horizontal_recent = crate::start_recent_layout() == crate::StartRecentLayout::Horizontal;
-    let app_count = f.len();
-    let mut nodes = Vec::with_capacity(pin_count + app_count + 32);
+pub(super) struct StartLayoutInput<'a> {
+    pub(super) w: i32,
+    pub(super) query_empty: bool,
+    pub(super) pinned_only: bool,
+    pub(super) grid_all: bool,
+    pub(super) pin_count: usize,
+    pub(super) recent_count: usize,
+    pub(super) horizontal_recent: bool,
+    pub(super) app_count: usize,
+    pub(super) indent: i32,
+    pub(super) all_entries: &'a [all_list::AllListEntry<'a>],
+}
+
+/// Pure section/node builder for Start's scrollable page in logical px relative to `list_y()`.
+/// Returns `(nodes, content_h, effective_recent_count, effective_app_count, all_cols)`.
+pub(super) fn build_start_nodes(inp: &StartLayoutInput<'_>) -> (Vec<StartNode>, i32, usize, usize, usize) {
+    let suppress_all = inp.query_empty && inp.pinned_only;
+    let recent_count = if suppress_all { 0 } else { inp.recent_count };
+    let app_count = if suppress_all { 0 } else { inp.app_count };
+    let mut nodes = Vec::with_capacity(inp.pin_count + app_count + 32);
     let mut y = 0;
 
-    if query_empty && pin_count > 0 {
+    if inp.query_empty && inp.pin_count > 0 {
         nodes.push(StartNode::SectionHeader {
             text: t!(
                 "Закреплённые",
@@ -72,8 +82,8 @@ pub(in crate::fly) fn start_layout(w: i32) -> StartLayout {
             bottom: y + START_HEADER_H,
         });
         y += START_HEADER_H;
-        let cw = (w - 24) / GRID_COLS as i32;
-        for idx in 0..pin_count {
+        let cw = (inp.w - 24) / GRID_COLS as i32;
+        for idx in 0..inp.pin_count {
             let (c, row) = ((idx % GRID_COLS) as i32, (idx / GRID_COLS) as i32);
             nodes.push(StartNode::PinTile {
                 idx,
@@ -83,9 +93,15 @@ pub(in crate::fly) fn start_layout(w: i32) -> StartLayout {
                 bottom: y + (row + 1) * PIN_H,
             });
         }
-        let pin_rows = pin_count.div_ceil(GRID_COLS) as i32;
+        let pin_rows = inp.pin_count.div_ceil(GRID_COLS) as i32;
         y += pin_rows * PIN_H;
-        y += SECTION_GAP;
+        if !suppress_all {
+            y += SECTION_GAP;
+        }
+    }
+
+    if suppress_all {
+        return (nodes, y, 0, 0, 0);
     }
 
     if recent_count > 0 {
@@ -96,24 +112,24 @@ pub(in crate::fly) fn start_layout(w: i32) -> StartLayout {
         });
         y += START_HEADER_H;
         for idx in 0..recent_count {
-            let (left, right, height) = if horizontal_recent {
-                let (left, right) = recent_column(w, idx);
+            let (left, right, height) = if inp.horizontal_recent {
+                let (left, right) = recent_column(inp.w, idx);
                 (left, right, RECENT_H)
             } else {
-                (12, w - 12, LIST_H)
+                (12, inp.w - 12, LIST_H)
             };
-            nodes.push(StartNode::AppRow { idx, left, top: y, right, bottom: y + height, tile: horizontal_recent });
-            if !horizontal_recent {
+            nodes.push(StartNode::AppRow { idx, left, top: y, right, bottom: y + height, tile: inp.horizontal_recent });
+            if !inp.horizontal_recent {
                 y += height;
             }
         }
-        if horizontal_recent {
+        if inp.horizontal_recent {
             y += RECENT_H;
         }
         y += SECTION_GAP;
     }
 
-    if query_empty {
+    if inp.query_empty {
         nodes.push(StartNode::SectionHeader {
             text: t!(
                 "Все",
@@ -135,8 +151,8 @@ pub(in crate::fly) fn start_layout(w: i32) -> StartLayout {
         y += START_HEADER_H;
     }
 
-    let all_cols = if grid_all {
-        let cw = (w - 24) / GRID_COLS as i32;
+    let all_cols = if inp.grid_all {
+        let cw = (inp.w - 24) / GRID_COLS as i32;
         for idx in recent_count..app_count {
             let i = idx - recent_count;
             let (c, row) = ((i % GRID_COLS) as i32, (i / GRID_COLS) as i32);
@@ -151,11 +167,36 @@ pub(in crate::fly) fn start_layout(w: i32) -> StartLayout {
         }
         y += (app_count - recent_count).div_ceil(GRID_COLS) as i32 * GRID_H;
         GRID_COLS
-    } else if query_empty {
-        let apps = lock_apps();
-        let open_folder = lock_open_group().clone();
-        let indent = folder_indent();
-        let entries: Vec<all_list::AllListEntry<'_>> = f
+    } else if inp.query_empty {
+        let (next_y, cols) = all_list::layout_all_list(inp.all_entries, inp.w, y, inp.indent, &mut nodes);
+        y = next_y;
+        cols
+    } else {
+        for idx in 0..app_count {
+            nodes.push(StartNode::AppRow { idx, left: 12, top: y, right: inp.w - 12, bottom: y + LIST_H, tile: false });
+            y += LIST_H;
+        }
+        1
+    };
+
+    (nodes, y, recent_count, app_count, all_cols)
+}
+
+/// Unified vertical layout for Start's single scrollable page in logical px relative to `list_y()`.
+pub(in crate::fly) fn start_layout(w: i32) -> StartLayout {
+    let query_empty = QUERY.with_borrow(|q| q.is_empty());
+    let pinned_only = crate::start_pinned_only();
+    let grid_all = all_grid();
+    let pin_count = visible_pin_count(query_empty);
+    let f = filtered();
+    let recent_count = SEG.get().n;
+    let horizontal_recent = crate::start_recent_layout() == crate::StartRecentLayout::Horizontal;
+    let app_count = f.len();
+    let indent = folder_indent();
+    let apps = (!pinned_only && query_empty && !grid_all).then(lock_apps);
+    let open_folder = if apps.is_some() { lock_open_group().clone() } else { String::new() };
+    let entries: Vec<all_list::AllListEntry<'_>> = match &apps {
+        Some(apps) => f
             .iter()
             .enumerate()
             .skip(recent_count)
@@ -165,19 +206,22 @@ pub(in crate::fly) fn start_layout(w: i32) -> StartLayout {
                     .map_or(("", false), |app| (app.name.as_str(), is_open_folder_child(app, &open_folder)));
                 all_list::AllListEntry { idx, name, is_open_folder_child: child }
             })
-            .collect();
-        let (next_y, cols) = all_list::layout_all_list(&entries, w, y, indent, &mut nodes);
-        y = next_y;
-        cols
-    } else {
-        for idx in 0..app_count {
-            nodes.push(StartNode::AppRow { idx, left: 12, top: y, right: w - 12, bottom: y + LIST_H, tile: false });
-            y += LIST_H;
-        }
-        1
+            .collect(),
+        None => Vec::new(),
     };
-
-    StartLayout { nodes, filtered: f, content_h: y, pin_count, recent_count, horizontal_recent, app_count, all_cols }
+    let (nodes, content_h, recent_count, app_count, all_cols) = build_start_nodes(&StartLayoutInput {
+        w,
+        query_empty,
+        pinned_only,
+        grid_all,
+        pin_count,
+        recent_count,
+        horizontal_recent,
+        app_count,
+        indent,
+        all_entries: &entries,
+    });
+    StartLayout { nodes, filtered: f, content_h, pin_count, recent_count, horizontal_recent, app_count, all_cols }
 }
 
 pub(in crate::fly) fn start_node_rect(left: i32, top: i32, right: i32, bottom: i32, scroll_y: i32) -> RECT {
@@ -236,5 +280,123 @@ mod recent_tiles_tests {
         assert_eq!(recent_horizontal(4, 3, 2, true), 4);
         assert_eq!(recent_horizontal(4, 3, 2, false), 3);
         assert_eq!(recent_horizontal(0, 0, 1, true), 0);
+    }
+
+    #[test]
+    fn pinned_only_omits_all_recent_and_letter_headers_while_preserving_pin_order_and_search() {
+        use super::all_list::{AllListEntry, NavDir, nav_items, next_start_sel, scroll_target_for_sel};
+        let entries = [
+            AllListEntry { idx: 2, name: "Alpha", is_open_folder_child: false },
+            AllListEntry { idx: 3, name: "Bravo", is_open_folder_child: false },
+            AllListEntry { idx: 4, name: "Zed", is_open_folder_child: false },
+        ];
+
+        // Baseline: pinned_only = false includes Pinned, Recent, All, LetterHeaders, and AppRows.
+        let (normal_nodes, _, norm_recent, norm_apps, norm_cols) = build_start_nodes(&StartLayoutInput {
+            w: 560,
+            query_empty: true,
+            pinned_only: false,
+            grid_all: false,
+            pin_count: 3,
+            recent_count: 2,
+            horizontal_recent: true,
+            app_count: 5,
+            indent: 12,
+            all_entries: &entries,
+        });
+        assert_eq!((norm_recent, norm_apps, norm_cols), (2, 5, 2));
+        assert!(normal_nodes.iter().any(|n| matches!(n, StartNode::LetterHeader { .. })));
+        assert!(normal_nodes.iter().any(|n| matches!(n, StartNode::AppRow { .. })));
+        assert_eq!(normal_nodes.iter().filter(|n| matches!(n, StartNode::SectionHeader { .. })).count(), 3);
+
+        // Pinned-only ON with empty query: only Pinned section header + PinTiles 0..3 in exact order.
+        for grid_all in [false, true] {
+            let (po_nodes, po_h, po_recent, po_apps, po_cols) = build_start_nodes(&StartLayoutInput {
+                w: 560,
+                query_empty: true,
+                pinned_only: true,
+                grid_all,
+                pin_count: 3,
+                recent_count: 2,
+                horizontal_recent: true,
+                app_count: 5,
+                indent: 12,
+                all_entries: &entries,
+            });
+            assert_eq!((po_recent, po_apps, po_cols), (0, 0, 0));
+            assert_eq!(po_h, START_HEADER_H + PIN_H);
+            assert!(po_nodes.iter().all(|n| !matches!(n, StartNode::AppRow { .. } | StartNode::LetterHeader { .. })));
+            assert_eq!(po_nodes.iter().filter(|n| matches!(n, StartNode::SectionHeader { .. })).count(), 1);
+            let pin_indices: Vec<usize> = po_nodes.iter().filter_map(|n| match *n {
+                StartNode::PinTile { idx, .. } => Some(idx),
+                _ => None,
+            }).collect();
+            assert_eq!(pin_indices, vec![0, 1, 2]);
+        }
+
+        // Pinned-only ON with non-empty search query: search results still appear normally, pins stay hidden.
+        let (search_nodes, search_h, s_recent, s_apps, s_cols) = build_start_nodes(&StartLayoutInput {
+            w: 560,
+            query_empty: false,
+            pinned_only: true,
+            grid_all: false,
+            pin_count: 0,
+            recent_count: 0,
+            horizontal_recent: false,
+            app_count: 3,
+            indent: 12,
+            all_entries: &[],
+        });
+        assert_eq!((s_recent, s_apps, s_cols), (0, 3, 1));
+        assert_eq!(search_h, 3 * LIST_H);
+        assert!(search_nodes.iter().all(|n| matches!(n, StartNode::AppRow { tile: false, .. })));
+        assert_eq!(search_nodes.len(), 3);
+
+        // Pinned-only ON with 0 pinned items: empty nodes, zero height, navigation and scrolling never panic.
+        let (empty_nodes, empty_h, e_recent, e_apps, e_cols) = build_start_nodes(&StartLayoutInput {
+            w: 560,
+            query_empty: true,
+            pinned_only: true,
+            grid_all: false,
+            pin_count: 0,
+            recent_count: 2,
+            horizontal_recent: false,
+            app_count: 5,
+            indent: 12,
+            all_entries: &entries,
+        });
+        assert!(empty_nodes.is_empty());
+        assert_eq!((empty_h, e_recent, e_apps, e_cols), (0, 0, 0, 0));
+        let empty_nav = nav_items(&empty_nodes, 0);
+        assert!(empty_nav.is_empty());
+        for dir in [NavDir::Up, NavDir::Down, NavDir::Left, NavDir::Right] {
+            assert_eq!(next_start_sel(&empty_nav, 0, dir, 0, 0, false, 0), None);
+        }
+        assert_eq!(scroll_target_for_sel(&empty_nodes, 0, 0, 0, 300, empty_h), 0);
+
+        // Multi-row pinned-only navigation stays within pins and scrolls cleanly.
+        let (multi_nodes, multi_h, _, _, _) = build_start_nodes(&StartLayoutInput {
+            w: 560,
+            query_empty: true,
+            pinned_only: true,
+            grid_all: false,
+            pin_count: 8,
+            recent_count: 0,
+            horizontal_recent: false,
+            app_count: 0,
+            indent: 12,
+            all_entries: &[],
+        });
+        assert_eq!(multi_h, START_HEADER_H + 2 * PIN_H);
+        let nav = nav_items(&multi_nodes, 8);
+        assert_eq!(nav.len(), 8);
+        assert_eq!(next_start_sel(&nav, 0, NavDir::Right, 8, 0, false, 0), Some(1));
+        assert_eq!(next_start_sel(&nav, 0, NavDir::Left, 8, 0, false, 0), Some(0));
+        assert_eq!(next_start_sel(&nav, 1, NavDir::Down, 8, 0, false, 0), Some(7));
+        assert_eq!(next_start_sel(&nav, 7, NavDir::Right, 8, 0, false, 0), Some(7));
+        assert_eq!(next_start_sel(&nav, 7, NavDir::Down, 8, 0, false, 0), Some(7));
+        assert_eq!(next_start_sel(&nav, 7, NavDir::Up, 8, 0, false, 0), Some(1));
+        assert_eq!(scroll_target_for_sel(&multi_nodes, 8, 7, 0, 120, multi_h), multi_h - 120);
+        assert_eq!(scroll_target_for_sel(&multi_nodes, 8, 0, multi_h - 120, 120, multi_h), 0);
     }
 }
