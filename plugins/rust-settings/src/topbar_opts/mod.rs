@@ -78,6 +78,7 @@ const FLAGS: &[(usize, &str, bool)] = &[
     (82, "topbar-cal-no-notifs.txt", false),
     (89, "topbar-shot-autocopy.txt", false),
     (98, "topbar-no-bar-hibernate.txt", true),
+    (100, "topbar-start-pinned-only.txt", false),
 ];
 
 fn appdata_dir() -> Option<PathBuf> {
@@ -501,5 +502,45 @@ mod tests {
         assert_eq!(read_opt_in(&dir, "topbar-no-bar-hibernate.txt"), None);
         assert!(!dir.join("topbar-no-bar-hibernate.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_pinned_only_flag_is_unique_defaults_off_persists_and_resets() {
+        use std::collections::HashSet;
+        let &(_, file, inv) = FLAGS.iter().find(|f| f.0 == 100).expect("missing StartPinnedOnly flag 100");
+        assert_eq!(file, "topbar-start-pinned-only.txt");
+        assert!(!inv);
+        assert_ne!(100, tiler::FLAG);
+        assert!(!(START_POWER_FLAG_BASE..=96).contains(&100));
+
+        let mut seen = HashSet::new();
+        for &(id, _, _) in FLAGS {
+            assert!(seen.insert(id as u8), "duplicate FLAGS id {id}");
+        }
+        let mut row_ids = HashSet::new();
+        for view in [cards::TopbarView::Island, cards::TopbarView::Position, cards::TopbarView::Buttons, cards::TopbarView::Windows, cards::TopbarView::Shots, cards::TopbarView::Clock, cards::TopbarView::More, cards::TopbarView::Enhancements] {
+            for row in sections::rows_for(view) {
+                let inner = match row { Row::Hint(r, _) => *r, other => other };
+                if let Row::Switch(_, _, Op::BarFlag(id)) = inner {
+                    assert!(row_ids.insert(id), "duplicate BarFlag id {id}");
+                }
+            }
+        }
+        assert!(row_ids.contains(&100));
+
+        let buttons = sections::rows_for(cards::TopbarView::Buttons);
+        assert!(buttons.iter().any(|r| matches!(r, Row::Hint(inner, _) if matches!(inner.as_ref(), Row::Switch(_, _, Op::BarFlag(100))))));
+
+        let dir = std::env::temp_dir().join(format!("wr_start_pinned_only_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_opt_in(&dir, file), None);
+        write_opt_in(&dir, file, 1);
+        assert_eq!(read_opt_in(&dir, file), Some(1));
+        write_opt_in(&dir, file, 0);
+        assert_eq!(read_opt_in(&dir, file), None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(include_str!("editors.rs").contains("\"topbar-start-pinned-only.txt\""));
     }
 }
